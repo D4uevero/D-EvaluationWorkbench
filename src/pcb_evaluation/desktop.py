@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QEventLoop, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QHBoxLayout,
@@ -1207,10 +1207,35 @@ def create_application(arguments):
     return app
 
 
+def show_main_window(app, window):
+    window.ensurePolished()
+    window.layout().activate()
+    if app.platformName() != "windows":
+        window.show()
+        return
+
+    from ctypes import byref, sizeof, windll, wintypes
+
+    hwnd = wintypes.HWND(int(window.winId()))
+    cloak_attribute = 13  # DWMWA_CLOAK keeps the window composed but invisible.
+    cloaked = wintypes.BOOL(True)
+    set_attribute = windll.dwmapi.DwmSetWindowAttribute
+    if set_attribute(hwnd, cloak_attribute, byref(cloaked), sizeof(cloaked)) != 0:
+        window.show()
+        return
+    try:
+        window.show()
+        app.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        window.repaint()
+    finally:
+        cloaked.value = False
+        set_attribute(hwnd, cloak_attribute, byref(cloaked), sizeof(cloaked))
+
+
 def main():
     app = create_application(sys.argv)
     root = default_run_dir()
     configure_runtime(root)
     window = EvaluationWindow(Runs(root))
-    window.show()
+    show_main_window(app, window)
     return app.exec()

@@ -4,3 +4,4 @@ runs/
 runtime/
 build/
 *.egg-info/
+/PCB Workbench.lnk

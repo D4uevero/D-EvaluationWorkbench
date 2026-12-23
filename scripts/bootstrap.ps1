@@ -1,6 +1,7 @@
 param(
     [switch]$SetupOnly,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$ShortcutOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,25 @@ $venv = Join-Path $project ".venv"
 $localPython = Join-Path $venv "Scripts\python.exe"
 $env:PCB_EVALUATION_HOME = $project
 $env:PYTHONPATH = Join-Path $project "src"
+
+function New-WorkbenchShortcut {
+    $windowedPython = Join-Path $venv "Scripts\pythonw.exe"
+    if (-not (Test-Path -LiteralPath $windowedPython -PathType Leaf)) {
+        throw "The project .venv is not ready. Run setup_environment.bat first."
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $project "PCB Workbench.lnk"))
+    $shortcut.TargetPath = $windowedPython
+    $shortcut.Arguments = '-I -B "{0}"' -f (Join-Path $PSScriptRoot "launch.pyw")
+    $shortcut.WorkingDirectory = $project
+    $shortcut.Description = "Open PCB Data and Evaluation Workbench"
+    $shortcut.Save()
+}
+
+if ($ShortcutOnly) {
+    New-WorkbenchShortcut
+    return
+}
 
 function Test-Python([string]$PythonPath, [switch]$Runtime, [switch]$Base) {
     if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
@@ -179,6 +199,9 @@ if (-not $runtimeReady) {
 
 if ($SetupOnly -or $Check) {
     Invoke-Python $localPython @("-B", "-c", "from pcb_evaluation.desktop import create_application")
+    if ($SetupOnly) {
+        New-WorkbenchShortcut
+    }
 } else {
-    Invoke-Python $localPython @("-B", "-m", "pcb_evaluation")
+    Invoke-Python $localPython @("-I", "-B", (Join-Path $PSScriptRoot "launch.pyw"))
 }

@@ -7,5 +7,5 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo Environment setup completed. Double-click run.bat to start.
+echo Environment setup completed. Double-click PCB Workbench to start.
 pause
