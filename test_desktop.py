@@ -1,0 +1,706 @@
+from threading import Event
+
+from PIL import Image
+import pytest
+
+from pcb_evaluation.file_io import file_version, read_json, write_json
+from pcb_evaluation.store import Runs
+
+
+@pytest.fixture
+def qt_app(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    settings = QSettings(str(tmp_path / "preferences.ini"), QSettings.Format.IniFormat)
+    from pcb_evaluation import (
+        manual_confirmation_page, ok_crop_page, ok_samples_page, ok_split_page,
+        supplemental_data_page, training_split_page,
+    )
+    for page in (manual_confirmation_page, ok_crop_page, ok_samples_page, ok_split_page,
+                 supplemental_data_page, training_split_page):
+        monkeypatch.setattr(page, "QSettings", lambda *_: settings)
+    return QApplication.instance() or QApplication([])
+
+
+def test_startup_skips_bad_manifests_and_loads_both_review_pages(tmp_path, qt_app):
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    store = Runs(tmp_path / "runs")
+    run_id = "000000000001"
+    production_id = "000000000002"
+    source = tmp_path / "images"
+    source.mkdir()
+    image = source / "a.png"
+    Image.new("RGB", (8, 8)).save(image)
+    record = {"image": image.name, "state": "ok", "boxes": 0, "size": [8, 8], "version": file_version(image)}
+    run = {"id": run_id, "source": str(source), "created_at": "2026-12-01", "status": "completed",
+           "weights": "detector.pt", "images": [record]}
+    write_json(store.directory(run_id) / "manifest.json", run)
+    corrupt = store.directory("000000000003") / "manifest.json"
+    corrupt.parent.mkdir()
+    corrupt.write_text("{", encoding="utf-8")
+    wrong_shape = store.directory("000000000004") / "manifest.json"
+    write_json(wrong_shape, {**run, "id": wrong_shape.parent.name, "images": None})
+    production = tmp_path / "production-runs"
+    write_json(production / production_id / "manifest.json", {
+        "id": production_id, "source": str(source), "created_at": run["created_at"], "status": "completed",
+        "total": 1, "anomalies": [], "images": [{**record, "decision": "OK", "production_boxes": []}],
+    })
+    corrupt_production = production / "000000000005" / "manifest.json"
+    write_json(corrupt_production, [])
+
+    window = EvaluationWindow(store)
+    try:
+        assert window.run_selector.currentData() == run_id
+        assert window.inference_page.run["id"] == run_id
+        assert window.inference_page.weights_path.text().endswith("detector.pt")
+        assert window.production_page.review.run["id"] == production_id
+        assert window.production_page.review.manual.isChecked()
+        assert str(corrupt) in window.run_warnings.text()
+        assert str(wrong_shape) in window.run_warnings.text()
+        assert str(corrupt_production) in window.production_page.run_warnings.text()
+        assert corrupt.read_text(encoding="utf-8") == "{"
+    finally:
+        window.close()
+
+
+def test_catalog_category_popup_scrolls_and_filters_missing_annotations(tmp_path, qt_app):
+    from importlib.resources import files
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    source = tmp_path / "dataset"
+    source.mkdir()
+    for name in ("annotated.png", "missing.png"):
+        Image.new("RGB", (80, 64)).save(source / name)
+    write_json(source / "annotated.json", annotation_document("annotated.png", (80, 64), [
+        rectangle_shape(f"banmian;label_{index:02d}", (3, 4, 18, 24)) for index in range(25)
+    ]))
+    dataset = Dataset.from_paths(source)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    window.setStyleSheet(files("pcb_evaluation").joinpath("theme.qss").read_text(encoding="utf-8"))
+    try:
+        window.show()
+        window.activateWindow()
+        page = window.catalog_page
+        page.controller.add(dataset)
+        page.picker.select(dataset)
+        page.scanned(scan_labelme(dataset))
+        assert all(item.text() != "打开评估记录目录" for item in window.findChildren(QPushButton))
+
+        category = page.category
+        category.showPopup()
+        QTest.qWait(30)
+        view = category.view()
+        scrollbar = view.verticalScrollBar()
+        assert scrollbar.isVisible() and scrollbar.maximum() > 0
+        scrollbar.setSliderPosition(scrollbar.maximum())
+        last = view.model().index(category.count() - 1, 0)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(last).center())
+        assert category.currentText() == "banmian;label_24"
+        assert page.counter.text() == "1 / 1"
+
+        category.setCurrentIndex(category.findText("异常项图片"))
+        assert page.current.image == "missing.png"
+        assert page.counter.text() == "1 / 1"
+    finally:
+        window.close()
+
+
+def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_path, qt_app, monkeypatch):
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.dataset_processing import cleanup_candidates, preprocess_dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        window.open_group(window.preprocessing_index)
+        page = window.preprocessing_page
+        dataset = Dataset.from_paths(tmp_path / "dataset")
+        window.catalog.add(dataset)
+        page.select(dataset)
+        operations = ("grid", "roi", "labels", "augment", "rename", "inspect")
+        assert page.current_operation() == "grid" and len(page.operation.buttons()) == len(operations)
+        for index, operation in enumerate(operations):
+            option = page.operation.button(index)
+            assert option.isVisible()
+            option.click()
+            option.click()
+            assert page.operation.checkedButton() is option
+            assert sum(item.isChecked() for item in page.operation.buttons()) == 1
+            assert [name for name, panel in page.option_pages.items() if panel.isVisible()] == [operation]
+            assert page.destination.isVisible() == (operation not in {"rename", "inspect"})
+            qt_app.processEvents()
+            assert page.start_button.geometry().bottom() < page.details.geometry().top()
+            assert page.start_button.geometry().right() == page.details.geometry().right()
+
+        assert not page.minimum_area.isVisible()
+        page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
+        assert page.minimum_area.isVisible()
+        calls = []
+
+        def record_task(_title, worker, _finished, *args, **_options):
+            calls.append((worker, args))
+
+        monkeypatch.setattr(page.job, "start", record_task)
+        page.start_button.click()
+        assert calls[-1] == (cleanup_candidates, (dataset, "blank", 100))
+        page.operation.button(1).click()
+        page.start_button.click()
+        assert calls[-1] == (preprocess_dataset, (dataset, page.destination.input.text(), "roi"))
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("allow_directory", [False, True])
+def test_dataset_dropdown_only_opens_at_arrow_and_lists_registered_data(tmp_path, qt_app, allow_directory):
+    from importlib.resources import files
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+
+    from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog
+    from pcb_evaluation.workbench_widgets import CatalogController, DatasetPicker
+
+    controller = CatalogController(DatasetCatalog(tmp_path / "datasets.json"))
+    registered = Dataset.from_paths(tmp_path / "boards", "PCB boards")
+    picker = DatasetPicker(controller, allow_directory=allow_directory)
+    picker.setStyleSheet(files("pcb_evaluation").joinpath("theme.qss").read_text(encoding="utf-8"))
+    picker.resize(360, 35)
+    picker.show()
+    try:
+        controller.add(registered)
+        assert picker.currentIndex() == -1
+        assert [picker.itemText(row) for row in range(picker.count())] == [registered.name]
+
+        field = picker.lineEdit() if allow_directory else picker
+        QTest.mouseClick(field, Qt.MouseButton.LeftButton, pos=field.rect().center())
+        assert not picker.view().isVisible()
+
+        option = QStyleOptionComboBox()
+        picker.initStyleOption(option)
+        arrow = picker.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, option,
+                                              QStyle.SubControl.SC_ComboBoxArrow, picker)
+        QTest.mouseClick(picker, Qt.MouseButton.LeftButton, pos=arrow.center())
+        QTest.qWait(qt_app.doubleClickInterval())
+        view = picker.view()
+        assert view.isVisible()
+        item = view.model().index(0, 0)
+        position = view.visualRect(item).center()
+        QTest.mouseMove(view.viewport(), position)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        assert picker.selected_dataset() == registered
+        assert not view.isVisible()
+    finally:
+        picker.close()
+
+
+def test_import_from_preprocessing_adds_shared_choice_without_changing_other_page(tmp_path, qt_app, monkeypatch):
+    from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation import workbench_widgets
+
+    first = Dataset.from_paths(tmp_path / "first")
+    second = Dataset.from_paths(tmp_path / "second")
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.catalog.add(first)
+        window.dataset_stats_page.dataset_picker.select(first)
+        window.dataset_handoff(first, "preprocess")
+        picker = window.preprocessing_page.dataset
+        assert picker.currentData() == first
+        monkeypatch.setattr(workbench_widgets, "choose_dataset", lambda _parent: second)
+        picker.import_button.click()
+        assert picker.currentData() == second
+        stats = window.dataset_stats_page.dataset_picker
+        assert stats.currentData() == first and stats.findData(second) != -1
+        assert list(DatasetCatalog(window.catalog.catalog.path).entries.values()) == [first, second]
+        picker.select(first)
+        assert picker.currentData() == first
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize(("page_name", "scan_name"), [
+    ("training_split_page", "scan"), ("dataset_stats_page", "scan_button"),
+])
+def test_data_source_chooses_registered_datasets_and_accepts_directory_paths(
+    tmp_path, qt_app, monkeypatch, page_name, scan_name,
+):
+    from PySide6.QtWidgets import QFileDialog
+
+    from pcb_evaluation import workbench_widgets
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    registered = Dataset.from_paths(tmp_path / "existing", "Existing", "images", "labels")
+    new_dataset = Dataset.from_paths(tmp_path / "new", "New", "images", "labels")
+    directory = tmp_path / "direct"
+    directory.mkdir()
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = getattr(window, page_name)
+        source = page.data_source
+        scan = getattr(page, scan_name)
+        picker = source.dataset_picker
+        window.catalog.add(registered)
+        assert not scan.isEnabled()
+        picker.select(registered)
+        assert scan.isEnabled() and source.value() == registered
+        source.show_directory(registered.root)
+        assert source.value() == registered
+
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(directory))
+        source.browse_button.click()
+        assert source.value() == str(directory)
+        assert len(window.catalog.catalog.entries) == 1
+
+        window.catalog.add(Dataset.from_paths(tmp_path / "other"))
+        assert source.value() == str(directory)
+        picker.select(registered)
+        picker.lineEdit().setText(str(directory))
+        assert source.value() == str(directory)
+        picker.select(registered)
+        assert source.value() == registered
+
+        monkeypatch.setattr(workbench_widgets, "choose_dataset", lambda _parent: new_dataset)
+        picker.import_button.click()
+        assert source.value() == new_dataset
+        assert window.dataset_stats_page.dataset_picker.findData(new_dataset) >= 0
+        assert window.training_split_page.dataset_picker.findData(new_dataset) >= 0
+        window.catalog.remove(new_dataset)
+        assert not source.value() and not scan.isEnabled()
+    finally:
+        window.close()
+
+
+def test_unified_export_page_exports_the_unsaved_split_and_all_formats(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QFileDialog
+
+    from pcb_evaluation.dataset_processing import preprocess_dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.training_split import SplitEntry, load_manifest, save_manifest
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+    from pcb_evaluation.dataset_catalog import Dataset
+
+    source = tmp_path / "source"
+    source.mkdir()
+    entries = []
+    for name in ("a", "b"):
+        Image.new("RGB", (32, 32)).save(source / f"{name}.png")
+        write_json(source / f"{name}.json", annotation_document(
+            f"{name}.png", (32, 32), [rectangle_shape("hanmian;maoci", (3, 4, 18, 22))]
+        ))
+        entries.append(SplitEntry(f"{name}.png", f"{name}.json", ("hanmian;maoci",)))
+    saved = tmp_path / "original.csv"
+    save_manifest(saved, source, entries)
+    destination = tmp_path / "exports"
+    destination.mkdir()
+
+    def wait_for_export(page):
+        for _ in range(150):
+            if page.job.pending is None:
+                break
+            QTest.qWait(20)
+        assert page.job.pending is None and page.result is not None, page.job.status.text()
+        return page.result
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.resize(980, 650)
+        window.show()
+        window.stats_tabs.setCurrentIndex(window.training_split_index)
+        window.open_group(window.stats_group)
+        split = window.training_split_page
+        split.display(*load_manifest(saved), path=saved)
+        split.images.selectRow(1)
+        split.move_selected("val")
+        assert split.dirty
+        split.export.click()
+
+        page = window.format_export_page
+        assert window.stats_tabs.currentIndex() == window.formats_index
+        assert page.current_format() == "YOLO" and page.source.currentData() == "current"
+        assert len(page.formats.buttons()) == 4 and all(item.isVisible() for item in page.formats.buttons())
+        assert "含未保存调整" in page.summary.text() and "val 1" in page.summary.text()
+        assert page.yolo_area.isVisible()
+        page.yolo_options.augmentation.enabled_checkbox.setChecked(False)
+        page.output.input.setText(str(destination))
+        page.export_button.click()
+        output = wait_for_export(page)
+        assert (output / "images" / "val" / "b.png").is_file()
+        assert {entry.image: entry.split for entry in load_manifest(saved)[1]} == {"a.png": "train", "b.png": "train"}
+        assert split.path == output / "split_manifest.csv" and not split.dirty
+
+        for index, target in ((1, "COCO"), (2, "VOC")):
+            page.formats.button(index).click()
+            assert page.current_format() == target and page.full.isVisible() and not page.yolo_area.isVisible()
+            page.export_button.click()
+            output = wait_for_export(page)
+            assert (output / "images" / "val" / "b.png").is_file()
+
+        page.source.setCurrentIndex(page.source.findData("file"))
+        page.manifest.input.setText(str(saved))
+        page.export_button.click()
+        output = wait_for_export(page)
+        assert (output / "images" / "train" / "b.png").is_file()
+
+        roi_output, datasets, _, _ = preprocess_dataset(Dataset.from_paths(source), destination, "roi")
+        page.formats.button(3).click()
+        classification_notice = page.summary.text()
+        previous_status = page.job.status.text()
+        page.export_button.click()
+        assert page.job.pending is None and page.job.status.text() == previous_status
+        page.formats.button(0).click()
+        assert page.summary.text() != classification_notice
+        page.formats.button(3).click()
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(roi_output))
+        page.classification.import_button.click()
+        assert page.classification.currentData() == datasets[0]
+        assert page.current_format() == "classification" and page.classification_row.isVisible()
+        assert not page.source.isVisible() and not page.full.isVisible()
+        page.export_button.click()
+        output = wait_for_export(page)
+        assert len(list(output.rglob("*.png"))) == 2
+    finally:
+        window.close()
+
+
+def test_preannotation_review_opens_result_and_unregistering_keeps_files(tmp_path, qt_app):
+    from PySide6.QtTest import QTest
+
+    from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document
+
+    result_root = tmp_path / "preannotation" / "data"
+    result_root.mkdir(parents=True)
+    image = result_root / "frame.png"
+    sidecar = image.with_suffix(".json")
+    Image.new("RGB", (48, 32)).save(image)
+    document = {**annotation_document(image.name, (48, 32), []), "pcb_preannotation_pending": True}
+    write_json(sidecar, document)
+    result = Dataset.from_paths(result_root, "预标注结果")
+    kept_root = tmp_path / "other"
+    kept_root.mkdir()
+    Image.new("RGB", (32, 32)).save(kept_root / "other.png")
+    kept = Dataset.from_paths(kept_root, "另一数据集")
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        browser = window.catalog_page
+        assert not browser.remove_dataset_button.isEnabled()
+        window.catalog.add(kept)
+        browser.picker.select(kept)
+        browser.scanned(scan_labelme(kept))
+        browser.category.setCurrentIndex(browser.category.findText("全部有效 JSON"))
+        browser.search.setText("other")
+        preannotation = window.preannotation_page
+        window.management_tabs.setCurrentIndex(1)
+        preannotation.finished((result_root.parent, [result], 1, []))
+        preannotation.review.click()
+        for _ in range(100):
+            if browser.job.pending is None:
+                break
+            QTest.qWait(20)
+        assert browser.job.pending is None
+        assert window.management_tabs.currentIndex() == window.catalog_tab
+        assert browser.picker.currentData() == result and browser.confirm_button.isVisible()
+        assert browser.category.findText("待确认标注") >= 0
+        assert browser.category.currentText() == "全部图片" and not browser.search.text()
+        assert browser.counter.text() == "1 / 1"
+        assert browser.confirm_button.text() == "确认并下一张"
+        assert "已确认 0 / 1 张" in browser.job.status.text()
+        assert not browser.statistics.isEnabled()
+
+        stats = window.dataset_stats_page
+        stats.dataset_picker.select(result)
+        assert stats.data_source.value() == result
+        browser.remove_dataset_button.click()
+
+        assert browser.picker.currentData() is None and browser.counter.text() == "0 / 0"
+        assert not browser.remove_dataset_button.isEnabled() and not preannotation.review.isEnabled()
+        assert stats.dataset_picker.currentData() is None and not stats.data_source.value()
+        assert list(DatasetCatalog(window.catalog.catalog.path).entries.values()) == [kept]
+        assert image.is_file() and read_json(sidecar) == document
+    finally:
+        window.close()
+
+
+def test_preannotation_review_skips_confirmed_and_resumes_after_reopen(tmp_path, qt_app):
+    from PySide6.QtTest import QTest
+
+    from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document
+
+    root = tmp_path / "batch" / "data"
+    root.mkdir(parents=True)
+    images = tuple(f"{letter}.png" for letter in "abcde")
+    for name in images:
+        path = root / name
+        Image.new("RGB", (48, 32)).save(path)
+        document = annotation_document(name, (48, 32), [])
+        if name in {"b.png", "d.png", "e.png"}:
+            document["pcb_preannotation_pending"] = True
+        write_json(path.with_suffix(".json"), document)
+    write_json(root.parent / "result_manifest.json", {
+        "workbench_result": "preannotation", "samples": [{"image": name} for name in images],
+    })
+    dataset = Dataset.from_paths(root, "预标注批次")
+    DatasetCatalog(tmp_path / "datasets.json").add(dataset)
+
+    def enter_review(window):
+        window.show()
+        window.management_tabs.setCurrentIndex(1)
+        preannotation = window.preannotation_page
+        assert preannotation.review.isEnabled()
+        preannotation.review.click()
+        browser = window.catalog_page
+        for _ in range(100):
+            if browser.job.pending is None:
+                break
+            QTest.qWait(20)
+        assert browser.job.pending is None and browser.picker.currentData() == dataset
+        return browser
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        browser = enter_review(window)
+        assert browser.current.image == "b.png"
+        assert "已确认 2 / 5 张" in browser.job.status.text()
+        browser.confirm_button.click()
+        assert browser.current.image == "d.png"
+        assert "已确认 3 / 5 张" in browser.job.status.text()
+        assert not read_json(root / "b.json").get("pcb_preannotation_pending")
+    finally:
+        window.close()
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        browser = enter_review(window)
+        assert browser.current.image == "d.png"
+        browser.confirm_button.click()
+        assert browser.current.image == "e.png"
+        browser.confirm_button.click()
+        assert "本批次已全部确认 · 已确认 5 / 5 张" in browser.job.status.text()
+        assert browser.statistics.isEnabled() and not browser.confirm_button.isVisible()
+        browser.statistics.click()
+        assert window.stack.currentIndex() == window.stats_group
+        assert window.training_split_page.dataset_picker.currentData() == dataset
+        stats = window.dataset_stats_page
+        for _ in range(100):
+            if stats.pending is None:
+                break
+            QTest.qWait(20)
+        assert stats.pending is None
+    finally:
+        window.close()
+
+
+def test_catalog_shortcuts_edit_and_recycle_only_the_current_annotation(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+
+    from pcb_evaluation import catalog_page
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    source = tmp_path / "dataset"
+    images, labels = source / "images", source / "labels"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    for name in ("board-a.png", "board-b.png"):
+        Image.new("RGB", (100, 80)).save(images / name)
+    polygon = {"label": "contour", "shape_type": "polygon", "points": [[32, 34], [46, 34], [39, 49]]}
+    shapes = [rectangle_shape("banmian;a", (3, 3, 14, 15)), rectangle_shape("banmian;b", (16, 3, 28, 15)), polygon]
+    sidecar = labels / "board-a.json"
+    write_json(sidecar, annotation_document("board-a.png", (100, 80), shapes))
+    dataset = Dataset.from_paths(source, images="images", annotations="labels")
+    recycled = tmp_path / "recycled.json"
+    questions, warnings = [], []
+    answer = QMessageBox.StandardButton.Yes
+
+    def confirm(_parent, title, *_args):
+        questions.append(title)
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, title, *_: warnings.append(title))
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("banmian;updated", True))
+    monkeypatch.setattr(catalog_page, "recycle_file", lambda path: path.rename(recycled))
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        window.activateWindow()
+        page = window.catalog_page
+        page.controller.add(dataset)
+        page.picker.select(dataset)
+        page.scanned(scan_labelme(dataset))
+        page.files.setFocus()
+        qt_app.processEvents()
+        QTest.keyClick(page.files, Qt.Key.Key_D)
+        assert page.current.image == "images/board-b.png"
+        assert "JSON 路径：未配对" in page.details.toPlainText()
+        assert "异常项：1" in page.details.toPlainText()
+        QTest.keyClick(page.files, Qt.Key.Key_A)
+        assert page.current.image == "images/board-a.png"
+        details = page.details.toPlainText().splitlines()
+        assert details[:7] == [
+            "文件名：board-a.png",
+            f"图片路径：{(images / 'board-a.png').resolve()}",
+            f"JSON 路径：{sidecar.resolve()}",
+            "尺寸：100 × 80 像素",
+            "类别：banmian;a、banmian;b、contour",
+            "异常项：0",
+            "标注：3 个",
+        ]
+        assert "1. banmian;a · rectangle · 4 点" in details
+        assert "3. contour · polygon · 3 点" in details
+
+        QTest.keyClick(page.files, Qt.Key.Key_R)
+        assert page.draw.isChecked() and page.canvas.hasFocus()
+        QTest.keyClick(page.canvas, Qt.Key.Key_R)
+        assert not page.draw.isChecked()
+        page.canvas._set_selection((0,))
+        QTest.keyClick(page.canvas, Qt.Key.Key_W)
+        assert read_json(sidecar)["shapes"][0]["label"] == "banmian;updated"
+
+        QTest.keyClick(page.canvas, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        assert page.canvas.selected_shape_indices == (0, 1, 2)
+        QTest.keyClick(page.canvas, Qt.Key.Key_Q)
+        assert read_json(sidecar)["shapes"] == [polygon]
+
+        page.search.setFocus()
+        QTest.keyClick(page.search, Qt.Key.Key_E)
+        assert page.search.text() == "e" and questions == ["删除矩形"]
+        page.reset_filters()
+        page.files.setFocus()
+        answer = QMessageBox.StandardButton.No
+        QTest.keyClick(page.files, Qt.Key.Key_E)
+        assert sidecar.exists() and not recycled.exists()
+
+        answer = QMessageBox.StandardButton.Yes
+        write_json(sidecar, {**read_json(sidecar), "description": "edited externally"})
+        QTest.keyClick(page.files, Qt.Key.Key_E)
+        assert warnings == ["标注回收失败"] and not recycled.exists()
+        page.preview_image(page.files.currentIndex())
+        QTest.keyClick(page.files, Qt.Key.Key_E)
+        assert recycled.exists() and not sidecar.exists()
+        assert (images / "board-a.png").exists() and page.current.annotation is None
+        assert not page.remove_json.isEnabled() and "缺少标注 JSON" in page.details.toPlainText()
+
+        QTest.keyClick(page.files, Qt.Key.Key_R)
+        page.canvas.rectangle_add_requested.emit([[3, 3], [16, 25]])
+        assert read_json(sidecar)["shapes"][0]["label"] == "banmian;updated"
+        assert not (images / "board-a.json").exists()
+        assert "异常项：0" in page.details.toPlainText()
+    finally:
+        window.close()
+
+
+def test_window_waits_for_active_dataset_scan_after_confirming_exit(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+    from pcb_evaluation import dataset_stats_page
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    started, stopping, finish = Event(), Event(), Event()
+
+    def scan(_directory, cancel, *, progress):
+        started.set()
+        assert cancel.wait(5)
+        stopping.set()
+        assert finish.wait(5)
+
+    prompts = []
+    choice = QMessageBox.StandardButton.No
+
+    def confirm(_window, _title, message, *_):
+        prompts.append(message)
+        return choice
+
+    monkeypatch.setattr(dataset_stats_page, "scan_dataset", scan)
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    window.show()
+    window.timer.setInterval(10)
+    try:
+        window.dataset_stats_page.data_source.input.setText(str(tmp_path))
+        window.dataset_stats_page.start_scan()
+        assert started.wait(5)
+        assert not window.close()
+        assert "数据统计" in prompts[-1]
+        assert not window.dataset_stats_page.cancel.is_set()
+
+        choice = QMessageBox.StandardButton.Yes
+        assert not window.close()
+        assert stopping.wait(5)
+        assert window.isVisible()
+        assert not window.centralWidget().isEnabled()
+        finish.set()
+        for _ in range(100):
+            if not window.isVisible():
+                break
+            QTest.qWait(20)
+        assert not window.isVisible()
+        assert len(prompts) == 2
+    finally:
+        finish.set()
+        choice = QMessageBox.StandardButton.Yes
+        window.close()
+
+
+def test_cancelled_inference_persists_interrupted_status(tmp_path, monkeypatch):
+    from pcb_evaluation import evaluation
+
+    source = tmp_path / "images"
+    source.mkdir()
+    for name in ("a.png", "b.png"):
+        Image.new("RGB", (8, 8)).save(source / name)
+    weights = tmp_path / "detector.pt"
+    weights.write_bytes(b"test weights")
+    predicting, finish = Event(), Event()
+    predictions = []
+
+    class Detector:
+        task = "detect"
+
+        def __init__(self, _weights):
+            pass
+
+    def predict(_model, _rgb, name, _options):
+        predictions.append(name)
+        predicting.set()
+        assert finish.wait(5)
+        return {"shapes": [], "imageWidth": 8, "imageHeight": 8}
+
+    monkeypatch.setattr(evaluation, "yolo_factory", lambda: Detector)
+    monkeypatch.setattr(evaluation.grid, "predict_grid", predict)
+    store = Runs(tmp_path / "runs")
+    run = store.start({"source": str(source), "weights": str(weights)})
+    try:
+        assert predicting.wait(5)
+        assert store.tasks.active_names() == ("推理或补分类",)
+        store.tasks.request_stop()
+    finally:
+        finish.set()
+        store.executor.shutdown(wait=True)
+
+    assert len(predictions) == 1
+    assert store.manifest(run["id"])["status"] == "interrupted"
+    assert not store.tasks.has_work()
