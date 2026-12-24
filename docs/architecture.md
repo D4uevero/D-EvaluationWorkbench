@@ -1,5 +1,13 @@
 # 架构设计
 
+## 工作台与项目管理
+
+PCB 主窗口负责页面导航和任务协调。`DetectionReportPages` 管理检测报告、按类别和缺陷类型筛选、图片预览及报告导出。选中的缺陷通过回调写入补充清单。
+
+`pcb_evaluation.project_manager` 负责装配项目管理窗口，并在交接时校验 LabelMe 格式、转换数据集目录。主窗口接收工作台自己的数据集模型并登记。Dataset Manager 通过回调交接所选数据集，也可独立启动。
+
+`tests/test_architecture.py` 检查两个应用的导入边界，以及 Dataset Manager 的分层依赖方向。
+
 ## 分层
 
 依赖方向为 `UI -> Application -> Domain`，Infrastructure 实现 Application 所需的持久化与解析能力，并依赖 Domain 数据模型。Domain 不依赖任何外层模块。
@@ -15,7 +23,7 @@
 
 扫描缓存写入、模型测试 JSON 写入和预处理引擎同样通过 Application 端口注入。预处理的具体引擎由 Infrastructure 的 `create_preprocessing_dependencies()` 统一创建，并只在 `main.py` 组合根装配；Application 不导入具体基础设施实现。
 
-模型测试按职责拆分为流程编排、批量/分块推理、LabelMe 文档构建、结果事务提交和可视化渲染。Pillow 可视化是 Infrastructure 适配器；失败回滚由独立提交器负责。预处理的数据源选择、扫描缓存复用和外部目录临时扫描由 `ProcessingRecordProvider` 封装，避免核心处理服务同时维护缓存状态。
+模型测试按职责拆分为流程编排、批量/分块推理、LabelMe 文档构建、结果事务提交和可视化渲染。Pillow 可视化是 Infrastructure 适配器。失败回滚由独立提交器负责。模型测试生成的评判记录与人工修改复用同一份 JSON 格式和注入的写入端口。预处理的数据源选择、扫描缓存复用和外部目录临时扫描由 `ProcessingRecordProvider` 封装。
 
 预处理 UI 不引用 `PreprocessingService`：`PreprocessingPage` 只与 `PreprocessingController` 协作，Controller 和后台 Worker 只依赖 `PreprocessingUseCase` 协议。操作允许的处理范围、输出模式和原地修改属性集中在 `operation_catalog`，页面展示规则与服务端校验共享同一份策略，避免两层分别维护条件分支。
 

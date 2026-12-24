@@ -48,32 +48,26 @@ def test_project_manager_handoff_registers_dataset_once(tmp_path, qt_app, monkey
         window.show()
         launch = next(item for item in window.findChildren(QPushButton)
                       if item.text() == "项目管理与模型测试")
-        launch.click()
-        manager = window.project_manager
-        assert manager.isVisible()
-        assert manager._home.selected_dataset_context() == (project.id, dataset.id)
-        handoff = next(item for item in manager.findChildren(QPushButton)
-                       if item.text() == "所选数据集进入 PCB 工作台")
-        handoff.click()
-        assert not manager.isVisible()
         browser = window.catalog_page
-        for _ in range(100):
-            if browser.job.pending is None:
-                break
-            QTest.qWait(20)
-        assert browser.job.pending is None
-        assert len(window.catalog.catalog.entries) == 1
+        for _ in range(2):
+            launch.click()
+            manager = window.project_manager
+            assert manager.isVisible()
+            assert manager._home.selected_dataset_context() == (project.id, dataset.id)
+            handoff = next(item for item in manager.findChildren(QPushButton)
+                           if item.text() == "所选数据集进入 PCB 工作台")
+            handoff.click()
+            assert not manager.isVisible()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            for _ in range(100):
+                if browser.job.pending is None:
+                    break
+                QTest.qWait(20)
+            assert browser.job.pending is None
+            assert len(window.catalog.catalog.entries) == 1
         registered = browser.picker.currentData()
         assert registered.root == str(source.resolve()) and registered.name == dataset.name
         assert browser.counter.text() == "1 / 1"
-        window.import_project_dataset(dataset)
-        for _ in range(100):
-            if browser.job.pending is None:
-                break
-            QTest.qWait(20)
-        assert browser.job.pending is None
-        assert len(window.catalog.catalog.entries) == 1
-        assert browser.picker.currentData() == registered
         assert image.is_file()
     finally:
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -122,6 +116,59 @@ def test_startup_skips_bad_manifests_and_loads_both_review_pages(tmp_path, qt_ap
         assert str(wrong_shape) in window.run_warnings.text()
         assert str(corrupt_production) in window.production_page.run_warnings.text()
         assert corrupt.read_text(encoding="utf-8") == "{"
+    finally:
+        window.close()
+
+
+def test_detection_report_keeps_category_filter_and_feedback_in_sync(tmp_path, qt_app):
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QPushButton
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.evaluation import INFERENCE
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    store = Runs(tmp_path / "runs")
+    run_id = "000000000001"
+    run_dir = store.directory(run_id)
+    image = tmp_path / "board.png"
+    size = (20, 20)
+    Image.new("RGB", size).save(image)
+    record = {"image": image.name, "state": "ok", "boxes": 1, "size": list(size), "version": file_version(image)}
+    write_json(run_dir / "manifest.json", {
+        "id": run_id, "source": str(tmp_path), "created_at": "2026-12-01", "status": "completed",
+        "weights": "detector.pt", "weights_sha256": "test", "inference": INFERENCE, "images": [record],
+    })
+    annotations = tmp_path / "annotations"
+    for folder, category in ((run_dir / "predictions", "banmian"), (annotations, "hanmian")):
+        write_json(folder / "board.json", annotation_document(
+            image.name, size, [rectangle_shape(category, (1, 1, 10, 10))],
+        ))
+    report = store.calculate(run_id, {"annotations": str(annotations)})
+
+    window = EvaluationWindow(store)
+    try:
+        window.open_inference_defects()
+        pages = window.detection_report
+        assert window.evaluation_tabs.currentIndex() == window.defect_review_index
+        assert pages.report["id"] == report["id"]
+        assert pages.issue_table.rowCount() == 2
+
+        pages.class_selector.setCurrentIndex(pages.class_selector.findData("hanmian"))
+        assert pages.scores.item(0, 0).text() == "hanmian"
+        assert pages.scores.rowCount() == pages.issue_table.rowCount() == 1
+        pages.issue_kind.setCurrentIndex(pages.issue_kind.findData("fp"))
+        assert pages.issue_table.rowCount() == 0
+        assert pages.scores.item(0, 0).text() == "hanmian"
+        pages.issue_kind.setCurrentIndex(pages.issue_kind.findData("fn"))
+        selection = QItemSelectionModel.SelectionFlag
+        pages.issue_table.setCurrentCell(0, 0, selection.ClearAndSelect | selection.Rows)
+        assert not pages.preview.image.isNull()
+        review_tab = window.evaluation_tabs.currentWidget()
+        add_feedback = next(item for item in review_tab.findChildren(QPushButton)
+                            if item.text() == "所选条目加入补充清单")
+        add_feedback.click()
+        findings = window.feedback_queue.load()
+        assert [(row["image"], row["kind"], row["label"]) for row in findings] == [(image.name, "fn", "hanmian")]
     finally:
         window.close()
 

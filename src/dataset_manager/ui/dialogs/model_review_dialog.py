@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -9,15 +10,20 @@ from PySide6.QtWidgets import (
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from dataset_manager.application.model_testing.review import (
-    load_review, review_totals, save_review,
-)
+from dataset_manager.application.model_testing.review import load_review, review_totals
 
 
 class ModelReviewDialog(QDialog):
-    def __init__(self, review_path: Path, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        review_path: Path,
+        parent: QWidget | None = None,
+        *,
+        save_review: Callable[[Path, list[dict]], None],
+    ) -> None:
         super().__init__(parent)
         self._path = review_path
+        self._save_review = save_review
         self._items = load_review(review_path)
         self._index = 0
         self.setWindowTitle("模型测试人工评判")
@@ -114,7 +120,7 @@ class ModelReviewDialog(QDialog):
         item["false_negatives"] = self._false_negatives.value()
         item["reviewed"] = self._reviewed.isChecked()
         try:
-            save_review(self._path, self._items)
+            self._save_review(self._path, self._items)
         except OSError as error:
             QMessageBox.critical(self, "保存评判失败", str(error))
             return False

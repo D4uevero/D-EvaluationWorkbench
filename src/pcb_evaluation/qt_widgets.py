@@ -19,6 +19,11 @@ def percentage(value):
     return "—" if value is None else f"{value:.2%}"
 
 
+def inference_caption(settings):
+    return (f"imgsz {settings['imgsz']}  ·  置信度 {settings['conf']:.3f}"
+            f"  ·  NMS IoU {settings['iou']:.3f}")
+
+
 def label(text="", role="", *, wrap=False):
     widget = QLabel(text)
     widget.setTextFormat(Qt.TextFormat.PlainText)
@@ -57,6 +62,19 @@ def card():
     layout.setContentsMargins(19, 16, 19, 17)
     layout.setSpacing(10)
     return frame, layout
+
+
+def metric_tile(layout, title, role):
+    tile = QFrame()
+    tile.setObjectName("metricTile" if role == "metric" else "countTile")
+    content = QVBoxLayout(tile)
+    content.setContentsMargins(14, 10, 14, 10)
+    content.setSpacing(3)
+    content.addWidget(label(title, "fieldLabel"))
+    value = label("—", role)
+    content.addWidget(value)
+    layout.addWidget(tile, 1)
+    return value
 
 
 class WorkProgress(QWidget):

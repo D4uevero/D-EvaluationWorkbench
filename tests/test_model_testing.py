@@ -13,7 +13,7 @@ from PIL import Image
 
 from dataset_manager.application.model_testing.models import ModelTestConfig, ModelType
 from dataset_manager.application.model_testing.prediction_executor import PredictionExecutor
-from dataset_manager.application.model_testing.review import load_review, review_totals, save_review
+from dataset_manager.application.model_testing.review import load_review, review_totals
 from dataset_manager.application.model_testing.service import ModelTestService as _ModelTestService
 from dataset_manager.domain.models.project import Dataset, Project, TaskType
 from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
@@ -393,7 +393,8 @@ class ModelTestServiceTests(unittest.TestCase):
             repository, project, dataset, model, records = self._context(
                 root, ("one.jpg", "two.jpg")
             )
-            result = ModelTestService(repository, _Cache(records), _Runner()).execute(
+            service = ModelTestService(repository, _Cache(records), _Runner())
+            result = service.execute(
                 self._config(
                     project, dataset, model, generate_visualizations=True,
                     visualization_output=workspace / "results",
@@ -402,7 +403,7 @@ class ModelTestServiceTests(unittest.TestCase):
             items = load_review(Path(result.review_path))
             items[0].update(reviewed=True, false_positives=1, false_negatives=2)
             items[1].update(reviewed=False, false_positives=0, false_negatives=10)
-            save_review(Path(result.review_path), items)
+            service.save_review(Path(result.review_path), items)
             totals = review_totals(load_review(Path(result.review_path)))
             self.assertEqual((totals.reviewed, totals.total), (1, 2))
             self.assertEqual((totals.true_positives, totals.false_positives, totals.false_negatives), (0, 1, 2))

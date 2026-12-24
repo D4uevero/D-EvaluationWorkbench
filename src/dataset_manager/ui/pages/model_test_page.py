@@ -474,7 +474,7 @@ class ModelTestPage(QWidget):
             QMessageBox.information(self, "暂无评判结果", "请先生成带框结果图。")
             return
         try:
-            dialog = ModelReviewDialog(path, self)
+            dialog = ModelReviewDialog(path, self, save_review=self._service.save_review)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "无法打开评判结果", str(error))
             return
