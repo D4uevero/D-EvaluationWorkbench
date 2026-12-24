@@ -115,6 +115,36 @@ def is_workbench_record(data):
     return isinstance(data, dict) and ("report_type" in data or "workbench_result" in data)
 
 
+def result_origins(root, cancel):
+    """Read provenance from the manifest beside a batch or inside its result directory."""
+    origins = {}
+    for directory in (root, root.parent):
+        check_cancelled(cancel)
+        try:
+            manifest = read_json(directory / "result_manifest.json")
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(manifest, dict) or manifest.get("workbench_result") not in (
+            "grid", "labels", "augment", "annotation_batches"
+        ):
+            continue
+        records = manifest.get("samples")
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            check_cancelled(cancel)
+            if not isinstance(record, dict):
+                continue
+            image, origin = record.get("image"), record.get("origin_image")
+            if not isinstance(image, str) or not isinstance(origin, str) or not Path(origin).is_absolute():
+                continue
+            relative = Path(image)
+            target = directory / relative
+            if not relative.anchor and ".." not in relative.parts and target.is_relative_to(root):
+                origins.setdefault(target, origin)
+    return origins
+
+
 def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_references=None):
     """Pair images with LabelMe annotations using relative stems and imagePath."""
     if not directory:
@@ -147,7 +177,8 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
 
     images = collect(image_root, IMAGE_SUFFIXES)
     annotations = collect(annotation_root, {".json"})
-    samples = {path: Sample(path.relative_to(root).as_posix()) for path in images}
+    origins = result_origins(root, cancel)
+    samples = {path: Sample(path.relative_to(root).as_posix(), origin=origins.get(path)) for path in images}
     by_stem = defaultdict(list)
     by_path = defaultdict(list)
     for path in images:
@@ -229,7 +260,8 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
             sample.shapes = raw["shapes"]
             sample.pending_review = bool(raw.get("pcb_preannotation_pending"))
             origin = raw.get("pcb_origin_image")
-            sample.origin = origin if isinstance(origin, str) and Path(origin).is_absolute() else None
+            if isinstance(origin, str) and Path(origin).is_absolute():
+                sample.origin = origin
 
     for image in measured(images, progress, offset=len(annotations), total=total):
         check_cancelled(cancel)

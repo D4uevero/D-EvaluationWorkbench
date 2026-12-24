@@ -1,5 +1,6 @@
 """Preprocessing that publishes reusable datasets and records sample origins."""
 
+from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+from shutil import copy2
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
@@ -39,6 +41,130 @@ def result_directory(destination, title, *sources):
         output.mkdir()
         yield output, final
         output.rename(final)
+
+
+ANNOTATED_BATCH = "有标注"
+OK_CANDIDATE_BATCH = "待筛选 OK"
+
+
+@dataclass(frozen=True)
+class AnnotationBatchResult:
+    directory: Path
+    annotated: Dataset | None
+    ok_candidates: Dataset | None
+    annotated_count: int
+    ok_count: int
+    issues: list[dict]
+    renamed: dict[str, str]
+
+
+class AnnotationBatchCollision(ValueError):
+    def __init__(self, root, conflicts, flatten):
+        self.flatten = flatten
+        self.rows = [
+            (str(root / sample.image), str(target), str(root / sample.annotation) if sample.annotation else "")
+            for group in conflicts for sample, target in group
+        ]
+        layout = "平铺输出" if flatten else "保留子目录"
+        super().__init__(f"{layout}发现 {len(conflicts):,} 组文件名冲突。")
+
+
+def export_annotation_batches(dataset, destination, cancel=None, *, flatten=False, rename_conflicts=False,
+                              include_annotated=True, include_ok=True, progress=None, phase=None, workers=4):
+    """Copy unambiguous pairs and unlabelled images into independent output batches."""
+    enabled = {ANNOTATED_BATCH: include_annotated, OK_CANDIDATE_BATCH: include_ok}
+    if not any(enabled.values()):
+        raise ValueError("请至少选择一个导出批次。")
+    _, image_root, _ = dataset.directories()
+    scan = scan_labelme(dataset, cancel, progress=progress, workers=workers)
+    missing = {issue["file"] for issue in scan.issues if issue["type"] == "missing_annotation"}
+    issues = [issue for issue in scan.issues if issue["type"] != "missing_annotation"]
+    planned = []
+    by_stem = defaultdict(list)
+    for sample in scan.samples:
+        check_cancelled(cancel)
+        if sample.ambiguous or (sample.shapes is None and sample.image not in missing):
+            continue
+        batch = ANNOTATED_BATCH if sample.shapes else OK_CANDIDATE_BATCH
+        if enabled[batch]:
+            relative = (scan.root / sample.image).relative_to(image_root)
+            target = Path(batch) / (relative.name if flatten else relative)
+            planned.append((sample, target))
+            by_stem[target.with_suffix("").as_posix().casefold()].append((sample, target))
+
+    conflicts = [
+        group for group in by_stem.values()
+        if len(group) > 1 and (flatten or any(sample.annotation for sample, _ in group))
+    ]
+    if conflicts and not (flatten and rename_conflicts):
+        raise AnnotationBatchCollision(scan.root, conflicts, flatten)
+
+    # Reserve original names across both batches before assigning numbered output names.
+    used = set(by_stem)
+    renamed_targets = {}
+    for group in conflicts:
+        for sample, target in group[1:]:
+            check_cancelled(cancel)
+            renamed_targets[sample.image] = allocate_image_name(target, used)
+
+    if phase is not None:
+        phase("正在复制图片和标注…")
+    records = []
+    renamed = {}
+    counts = dict.fromkeys(enabled, 0)
+    with result_directory(destination, "标注分批", scan.root) as (stage, final):
+        for batch, include in enabled.items():
+            if include:
+                (stage / batch).mkdir()
+        for sample, target in measured(planned, progress):
+            check_cancelled(cancel)
+            source = source_file(scan.root, sample.image, IMAGE_SUFFIXES)
+            if sample.image in renamed_targets:
+                target = renamed_targets[sample.image]
+                renamed[str(source)] = target.as_posix()
+            image_version = file_version(source)
+            output = stage / target
+            annotation = None
+            label_path = None
+            if sample.annotation:
+                annotation = source_file(scan.root, sample.annotation, {".json"})
+                annotation_version = file_version(annotation)
+                raw = read_json(annotation)
+                if (not isinstance(raw, dict) or raw.get("shapes") != sample.shapes
+                        or not paired_image(raw, [source.name])):
+                    raise ValueError(f"标注已发生变化，请重新扫描：{annotation}")
+                label_path = output.with_suffix(".json")
+
+            output.parent.mkdir(parents=True, exist_ok=True)
+            copy_image(source, output)
+            if annotation is not None:
+                update_image_path = output.name != source.name or raw.get("imagePath") not in (None, output.name)
+                if "pcb_origin_image" in raw or update_image_path:
+                    raw.pop("pcb_origin_image", None)
+                    if update_image_path:
+                        raw["imagePath"] = output.name
+                    write_json(label_path, raw)
+                else:
+                    copy2(annotation, label_path)
+                if file_version(annotation) != annotation_version:
+                    raise ValueError(f"复制期间标注已发生变化：{annotation}")
+            if file_version(source) != image_version:
+                raise ValueError(f"复制期间原图已发生变化：{source}")
+
+            batch = target.parts[0]
+            counts[batch] += 1
+            records.append({"image": target.as_posix(), "annotation": label_path.relative_to(stage).as_posix()
+                            if label_path else None, "source_image": str(source), "batch": batch,
+                            "source_annotation": str(annotation) if annotation else None,
+                            "origin_image": sample.origin or str(source)})
+        check_cancelled(cancel)
+        write_json(stage / "result_manifest.json", {"workbench_result": "annotation_batches", "version": 1,
+                                                   "flatten": flatten, "samples": records, "issues": issues})
+
+    annotated_count, ok_count = counts[ANNOTATED_BATCH], counts[OK_CANDIDATE_BATCH]
+    annotated = Dataset.from_paths(final / ANNOTATED_BATCH, f"{final.name} / {ANNOTATED_BATCH}") if annotated_count else None
+    ok_candidates = Dataset.from_paths(final / OK_CANDIDATE_BATCH, f"{final.name} / {OK_CANDIDATE_BATCH}") if ok_count else None
+    return AnnotationBatchResult(final, annotated, ok_candidates, annotated_count, ok_count, issues, renamed)
 
 
 @dataclass(frozen=True)
@@ -213,9 +339,11 @@ def preprocess_dataset(dataset, destination, operation, cancel=None, *, progress
                     origin = sample.origin or str(source)
                     label_path = path.with_suffix(".json") if selected is not None else None
                     if label_path:
-                        write_json(label_path, {**raw, "shapes": selected, "imagePath": path.name, "imageData": None,
-                                                "imageWidth": result_size[0], "imageHeight": result_size[1],
-                                                "pcb_origin_image": origin})
+                        document = {**raw, "shapes": selected, "imagePath": path.name,
+                                    "imageWidth": result_size[0], "imageHeight": result_size[1]}
+                        document.pop("imageData", None)
+                        document.pop("pcb_origin_image", None)
+                        write_json(label_path, document)
                     records.append({"image": target.as_posix(), "annotation": label_path.relative_to(stage).as_posix()
                                     if label_path else None, "source_image": str(source), "origin_image": origin,
                                     "source_annotation": str(annotation), "window": window, "category": category,

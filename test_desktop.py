@@ -342,7 +342,7 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         dataset = Dataset.from_paths(tmp_path / "dataset")
         window.catalog.add(dataset)
         page.select(dataset)
-        operations = ("grid", "roi", "labels", "augment", "rename", "inspect")
+        operations = ("grid", "roi", "labels", "augment", "rename", "inspect", "annotation_batches")
         assert page.current_operation() == "grid" and len(page.operation.buttons()) == len(operations)
         for index, operation in enumerate(operations):
             option = page.operation.button(index)
@@ -357,6 +357,7 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
             assert page.start_button.geometry().bottom() < page.details.geometry().top()
             assert page.start_button.geometry().right() == page.details.geometry().right()
 
+        page.operation.button(operations.index("inspect")).click()
         assert not page.minimum_area.isVisible()
         page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
         assert page.minimum_area.isVisible()
@@ -371,6 +372,72 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         page.operation.button(1).click()
         page.start_button.click()
         assert calls[-1] == (preprocess_dataset, (dataset, page.destination.input.text(), "roi"))
+    finally:
+        window.close()
+
+
+def test_annotation_batches_retry_flat_collision_and_handoff_ok_batch(tmp_path, qt_app, monkeypatch):
+    from time import monotonic, sleep
+
+    from PySide6.QtWidgets import QMessageBox
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.processing_pages import PREPROCESS_OPERATIONS
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    source = tmp_path / "source"
+    first, second = source / "first/board.png", source / "second/board.png"
+    for image in (first, second):
+        image.parent.mkdir(parents=True)
+        Image.new("RGB", (8, 8)).save(image)
+    write_json(first.with_suffix(".json"), {"imagePath": first.name, "shapes": []})
+    dataset = Dataset.from_paths(source)
+    destination = tmp_path / "output"
+
+    def finish_task(task):
+        deadline = monotonic() + 15
+        while task.pending is not None and monotonic() < deadline:
+            qt_app.processEvents()
+            sleep(0.02)
+        assert task.pending is None
+
+    window = EvaluationWindow(Runs(tmp_path / "runtime" / "runs"))
+    try:
+        window.show()
+        window.open_group(window.preprocessing_index)
+        page = window.preprocessing_page
+        window.catalog.add(dataset)
+        page.select(dataset)
+        index = next(index for index, (_, operation, _) in enumerate(PREPROCESS_OPERATIONS)
+                     if operation == "annotation_batches")
+        page.operation.button(index).click()
+        page.destination.input.setText(str(destination))
+        assert page.batch_layout.currentData() is False
+        page.batch_layout.setCurrentIndex(page.batch_layout.findData(True))
+        page.start_button.click()
+        finish_task(page.job)
+        assert "文件名冲突" in page.job.status.text()
+        assert {page.details.item(row, 0).text() for row in range(page.details.rowCount())} == {str(first), str(second)}
+        assert not destination.exists()
+
+        assert page.retry_batch_button.isVisible()
+        page.retry_batch_button.click()
+        finish_task(page.job)
+        assert not page.retry_batch_button.isVisible()
+        assert page.details.item(0, 0).text() == str(second)
+        assert page.details.item(0, 2).text() == "待筛选 OK/board_2.png"
+        assert page.ok_button.isVisible(), page.job.status.text()
+        page.ok_button.click()
+        ok_page = window.ok_samples_page
+        assert window.stack.currentIndex() == window.supplemental_index
+        assert window.ok_tabs.currentIndex() == window.ok_dataset_index
+        assert window.ok_dataset_picker.currentData() == page.ok_candidates
+        finish_task(ok_page)
+        assert ok_page.images.input.text() == ok_page.labels.input.text() == page.ok_candidates.root
+        assert ok_page.list.rowCount() == 2
+        assert [(ok_page.list.item(row, 0).text(), ok_page.list.item(row, 1).text()) for row in range(2)] == [
+            ("board.png", "空标签"), ("board_2.png", "缺少标签"),
+        ]
     finally:
         window.close()
 

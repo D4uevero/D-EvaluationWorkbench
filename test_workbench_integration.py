@@ -8,11 +8,15 @@ from PIL import Image
 
 from pcb_evaluation.augmented_split import AugmentedSplit
 from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog, scan_labelme
-from pcb_evaluation.dataset_processing import cleanup_candidates, preprocess_dataset, recycle_candidates
+from pcb_evaluation.dataset_processing import (
+    AnnotationBatchCollision, LabelOutput, cleanup_candidates, export_annotation_batches, preprocess_dataset,
+    recycle_candidates,
+)
 from pcb_evaluation.detection_formats import export_detection_format
 from pcb_evaluation.evaluation_feedback import FeedbackQueue, detection_feedback, prepare_feedback_batch
 from pcb_evaluation.file_io import file_version, read_json, write_json
 from pcb_evaluation.incremental_split import plan_incremental_split, save_incremental_manifests
+from pcb_evaluation.ok_samples import scan_ok_samples
 from pcb_evaluation.training_export import (
     YoloExportPlan, YoloExportSettings, export_planned_split, export_yolo, plan_augmented_split,
 )
@@ -34,13 +38,96 @@ def membership(output):
 
 
 class WorkbenchIntegrationTests(unittest.TestCase):
+    def test_annotation_batches_route_empty_and_missing_to_ok_screening(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            images, labels = source / "images", source / "labels"
+            positive = labeled_image(images, "line/positive.png", "blue",
+                                     [rectangle_shape("banmian;bansun", (8, 3, 29, 15))])
+            empty = labeled_image(images, "line/empty.png", "white", [])
+            missing = labeled_image(images, "line/missing.png", "white", [])
+            broken = labeled_image(images, "line/broken.png", "white", [])
+            missing.with_suffix(".json").unlink()
+            broken.with_suffix(".json").unlink()
+
+            label_dir = labels / "line"
+            label_dir.mkdir(parents=True)
+            positive_label = positive.with_suffix(".json").rename(label_dir / "positive.json")
+            positive_document = read_json(positive_label)
+            original = str(root / "archived" / "original.png")
+            write_json(positive_label, {**positive_document, "pcb_origin_image": original})
+            empty_label = labels / "other-name.json"
+            document = read_json(empty.with_suffix(".json"))
+            empty.with_suffix(".json").unlink()
+            write_json(empty_label, {**document, "imagePath": "line/empty.png", "custom": {"keep": True}})
+            (label_dir / "broken.json").write_text("{", encoding="utf-8")
+            dataset = Dataset.from_paths(source, images="images", annotations="labels")
+
+            result = export_annotation_batches(dataset, root / "output")
+            self.assertEqual((result.annotated_count, result.ok_count), (1, 2))
+            self.assertEqual([issue["type"] for issue in result.issues], ["unreadable_json"])
+            annotated, ok = Path(result.annotated.root), Path(result.ok_candidates.root)
+            self.assertEqual(read_json(annotated / "line/positive.json"), positive_document)
+            self.assertEqual(read_json(positive_label)["pcb_origin_image"], original)
+            self.assertEqual(scan_labelme(result.annotated).samples[0].origin, original)
+            self.assertEqual((ok / "line/missing.png").read_bytes(), missing.read_bytes())
+            self.assertFalse((ok / "line/missing.json").exists())
+            self.assertFalse((ok / "line/broken.png").exists())
+            self.assertEqual(read_json(ok / "line/empty.json"), {**document, "custom": {"keep": True}})
+            self.assertEqual(read_json(empty_label)["imagePath"], "line/empty.png")
+            self.assertEqual([(item.image.path.as_posix(), len(item.labels)) for item in scan_ok_samples(ok, ok).samples],
+                             [("line/empty.png", 1), ("line/missing.png", 0)])
+
+            flat = export_annotation_batches(dataset, root / "output", flatten=True, include_annotated=False)
+            self.assertIsNone(flat.annotated)
+            self.assertEqual({path.name for path in Path(flat.ok_candidates.root).iterdir()},
+                             {"empty.png", "empty.json", "missing.png"})
+
+    def test_annotation_batches_resolve_flat_stem_collisions_only_when_requested(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, destination = root / "source", root / "output"
+            first = labeled_image(source, "first/board.png", "white", [])
+            reserved = labeled_image(source, "first/board_2.png", "white", [])
+            second = labeled_image(source, "second/BOARD.jpg", "white", [])
+            second_label = second.with_suffix(".json")
+            write_json(second_label, {"shapes": [], "custom": {"keep": True}})
+            original_label = second_label.read_bytes()
+            missing = labeled_image(source, "third/board.png", "white", [])
+            missing.with_suffix(".json").unlink()
+            dataset = Dataset.from_paths(source)
+
+            with self.assertRaises(AnnotationBatchCollision) as conflict:
+                export_annotation_batches(dataset, destination, flatten=True)
+            self.assertEqual({row[0] for row in conflict.exception.rows}, {str(first), str(second), str(missing)})
+            self.assertFalse(destination.exists())
+            preserved = export_annotation_batches(dataset, destination)
+            self.assertEqual(preserved.ok_count, 4)
+            self.assertTrue((Path(preserved.ok_candidates.root) / "second/BOARD.jpg").is_file())
+            self.assertFalse(preserved.renamed)
+
+            flat = export_annotation_batches(dataset, destination, flatten=True, rename_conflicts=True)
+            ok = Path(flat.ok_candidates.root)
+            self.assertEqual(flat.renamed, {str(second): "待筛选 OK/BOARD_3.jpg", str(missing): "待筛选 OK/board_4.png"})
+            self.assertEqual((ok / reserved.name).read_bytes(), reserved.read_bytes())
+            self.assertEqual((ok / "BOARD_3.jpg").read_bytes(), second.read_bytes())
+            self.assertEqual(read_json(ok / "BOARD_3.json"), {"shapes": [], "custom": {"keep": True},
+                                                            "imagePath": "BOARD_3.jpg"})
+            self.assertFalse((ok / "board_4.json").exists())
+            self.assertEqual(second_label.read_bytes(), original_label)
+            self.assertEqual(len(scan_ok_samples(ok, ok).samples), 4)
+
     def test_registered_crops_keep_the_existing_split_and_export_membership(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             source, destination = root / "input", root / "output"
             for index in range(4):
-                labeled_image(source, f"sample{index}.png", (index, 40, 20),
-                              [rectangle_shape("banmian;bansun", (8, 3, 29, 15))])
+                image = labeled_image(source, f"sample{index}.png", (index, 40, 20),
+                                      [rectangle_shape("banmian;bansun", (8, 3, 29, 15))])
+                if index == 0:
+                    label = image.with_suffix(".json")
+                    write_json(label, {**read_json(label), "pcb_origin_image": str(image)})
             catalog = DatasetCatalog(root / "datasets.json")
             dataset = Dataset.from_paths(source)
             catalog.add(dataset)
@@ -51,6 +138,21 @@ class WorkbenchIntegrationTests(unittest.TestCase):
             crop_root, entries, issues = generate_manifest(crops, random_seed=21)
             self.assertFalse(issues)
             self.assertTrue(all(entry.origin and Path(entry.origin).parent == source for entry in entries))
+            for entry in entries:
+                raw = read_json(crop_root / entry.annotation)
+                self.assertNotIn("pcb_origin_image", raw)
+                self.assertNotIn("imageData", raw)
+                self.assertEqual(raw["imagePath"], Path(entry.image).name)
+                with Image.open(crop_root / entry.image) as image:
+                    self.assertEqual((raw["imageWidth"], raw["imageHeight"]), image.size)
+
+            batches = export_annotation_batches(crops, destination)
+            batch_scan = scan_labelme(batches.annotated)
+            self.assertEqual({sample.origin for sample in batch_scan.samples}, {entry.origin for entry in entries})
+            for sample in batch_scan.samples:
+                raw = read_json(batch_scan.root / sample.annotation)
+                self.assertNotIn("pcb_origin_image", raw)
+                self.assertNotIn("imageData", raw)
             self.assertEqual([item.split for item in entries],
                              [item.split for item in random_split([replace(row, origin=None) for row in entries], 21)])
             csv = root / "baseline.csv"
@@ -70,6 +172,49 @@ class WorkbenchIntegrationTests(unittest.TestCase):
             augmented_coco = export_detection_format(plan.source, plan.entries, destination, "COCO",
                                                       augmented_plan=plan)
             self.assertEqual(membership(augmented_coco), membership(augmented_yolo))
+
+    def test_label_split_and_augmentation_keep_provenance_in_batch_manifests(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            origin = str(root / "original" / "board.png")
+            shape = rectangle_shape("banmian;yiwu", (8, 3, 29, 15))
+            shape["attributes"] = {"surface": True}
+            image = labeled_image(source, "line/board.png", "blue", [shape])
+            raw = {**read_json(image.with_suffix(".json")), "pcb_origin_image": origin,
+                   "pcb_preannotation_pending": False}
+            write_json(image.with_suffix(".json"), raw)
+            dataset = Dataset.from_paths(source)
+            operations = (
+                ("labels", {"outputs": (LabelOutput("before", "before", "before"),
+                                        LabelOutput("after", "after", "after"))}),
+                ("augment", {"augmentation": Augmentation(operations=(("rotate_90", None),))}),
+            )
+            for operation, settings in operations:
+                with self.subTest(operation=operation):
+                    final, outputs, count, issues = preprocess_dataset(dataset, root / "results", operation, **settings)
+                    self.assertEqual((count, issues), (2, []))
+                    records = read_json(final / "result_manifest.json")["samples"]
+                    self.assertEqual({record["origin_image"] for record in records}, {origin})
+                    if operation == "augment":
+                        self.assertEqual([record["operations"] for record in records], [[], [["rotate_90", None]]])
+                    else:
+                        self.assertEqual({record["category"] for record in records}, {"banmian", "yiwu"})
+                    for output in outputs:
+                        data_root, entries, issues = generate_manifest(output)
+                        self.assertTrue(entries)
+                        self.assertFalse(issues)
+                        for entry in entries:
+                            self.assertEqual(entry.origin, origin)
+                            label = read_json(data_root / entry.annotation)
+                            self.assertNotIn("pcb_origin_image", label)
+                            self.assertNotIn("imageData", label)
+                            self.assertEqual(label["imagePath"], Path(entry.image).name)
+                            self.assertIs(label["pcb_preannotation_pending"], False)
+                            self.assertEqual(label["shapes"][0]["attributes"], shape["attributes"])
+                            self.assertEqual(label["shapes"][0]["label"], entry.labels[0])
+                            with Image.open(data_root / entry.image) as copied:
+                                self.assertEqual((label["imageWidth"], label["imageHeight"]), copied.size)
 
     def test_separate_roots_and_image_path_fallback_keep_polygons_browsable(self):
         with TemporaryDirectory() as temporary:

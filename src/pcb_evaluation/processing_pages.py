@@ -12,7 +12,10 @@ from PySide6.QtWidgets import (
 )
 
 from .augmentation_options import AugmentationOptions
-from .dataset_processing import LabelOutput, cleanup_candidates, preprocess_dataset, recycle_candidates, rename_labels
+from .dataset_processing import (
+    ANNOTATED_BATCH, OK_CANDIDATE_BATCH, AnnotationBatchCollision, LabelOutput,
+    cleanup_candidates, export_annotation_batches, preprocess_dataset, recycle_candidates, rename_labels,
+)
 from .detection_formats import export_classification, export_detection_format, load_roi_dataset, read_roi_result
 from .preannotation import PreannotationSettings, preannotate, preannotation_images
 from .qt_widgets import PathField, button, card, fill_table, label, table
@@ -68,6 +71,7 @@ PREPROCESS_OPERATIONS = (
     ("图像增强", "augment", "生成增强图"),
     ("批量标签重命名", "rename", "批量重命名"),
     ("数据检查", "inspect", "扫描候选"),
+    ("按标注状态分批导出", "annotation_batches", "导出批次"),
 )
 
 
@@ -78,6 +82,7 @@ class PreprocessingPage:
         self.handoff = handoff
         self.candidate_dataset = None
         self.candidates = []
+        self.ok_candidates = None
         self.controls = QWidget()
         controls = QVBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
@@ -170,9 +175,22 @@ class PreprocessingPage:
         inspect.addRow("最小边缘连通域面积", self.minimum_area)
         inspect.setRowVisible(self.minimum_area, False)
         self.check_mode.currentIndexChanged.connect(lambda: self.update_check_parameters(inspect))
+        batches = form_page(parameters)
+        batch_options = QHBoxLayout()
+        self.include_annotated = QCheckBox(ANNOTATED_BATCH)
+        self.include_ok = QCheckBox(OK_CANDIDATE_BATCH)
+        for option in (self.include_annotated, self.include_ok):
+            option.setChecked(True)
+            batch_options.addWidget(option)
+        batch_options.addStretch(1)
+        batches.addRow("导出批次", batch_options)
+        self.batch_layout = choice((("保留子目录", False), ("平铺输出", True)))
+        self.batch_layout.setMaximumWidth(300)
+        batches.addRow("目录结构", self.batch_layout)
         self.option_pages = {
             "grid": grid.parentWidget(), "roi": roi.parentWidget(), "labels": labels.parentWidget(),
             "augment": self.augmentation, "rename": rename.parentWidget(), "inspect": inspect.parentWidget(),
+            "annotation_batches": batches.parentWidget(),
         }
         for page in self.option_pages.values():
             page.hide()
@@ -195,11 +213,20 @@ class PreprocessingPage:
         self.next_button = button("使用处理结果", self.open_result)
         self.next_button.setEnabled(False)
         actions.addWidget(self.next_button)
+        self.ok_button = button("去筛选 OK 样本", self.open_ok_candidates)
+        actions.addWidget(self.ok_button)
+        self.retry_batch_button = button("批量改名并重新导出", lambda: self.start(rename_conflicts=True))
+        self.retry_batch_button.setToolTip("给重名的导出副本添加编号并同步更新配对标注。")
+        self.retry_batch_button.hide()
+        actions.addWidget(self.retry_batch_button)
         actions.addStretch(1)
         controls.addLayout(actions)
         self.job = WorkbenchTask(layout, "数据预处理", tasks, controls=self.controls)
         self.operation.idToggled.connect(self.change_operation)
         self.dataset.currentIndexChanged.connect(self.clear_candidates)
+        for changed in (self.dataset.currentIndexChanged, self.destination.input.textChanged,
+                        self.batch_layout.currentIndexChanged, self.include_annotated.toggled, self.include_ok.toggled):
+            changed.connect(self.retry_batch_button.hide)
         self.result_picker.currentIndexChanged.connect(self.update_result_actions)
         self.catalog.changed.connect(self.update_result_actions)
         self.check_mode.currentIndexChanged.connect(self.clear_candidates)
@@ -225,7 +252,9 @@ class PreprocessingPage:
         self.parameter_area.verticalScrollBar().setValue(0)
         self.destination.setVisible(operation not in {"inspect", "rename"})
         self.start_button.setText(action)
+        self.retry_batch_button.hide()
         self.clear_candidates()
+        self.update_result_actions()
 
     def select(self, dataset):
         self.dataset.select(dataset)
@@ -242,7 +271,7 @@ class PreprocessingPage:
         self.recycle_button.setEnabled(any(index.row() < len(self.candidates)
                                            for index in self.details.selectionModel().selectedRows()))
 
-    def start(self):
+    def start(self, *, rename_conflicts=False):
         dataset = self.dataset.currentData()
         if dataset is None:
             self.job.status.setText("请先选择已登记的数据集。")
@@ -269,6 +298,19 @@ class PreprocessingPage:
         if not destination:
             self.job.status.setText("请选择结果保存位置。")
             return
+        if operation == "annotation_batches":
+            if not (self.include_annotated.isChecked() or self.include_ok.isChecked()):
+                self.job.status.setText("请至少选择一个导出批次。")
+                return
+            self.ok_candidates = None
+            self.result_picker.clear()
+            self.update_result_actions()
+            self.retry_batch_button.hide()
+            self.job.start("正在扫描标注状态…", export_annotation_batches, self.show_annotation_batches,
+                           dataset, destination, flatten=self.batch_layout.currentData(), rename_conflicts=rename_conflicts,
+                           include_annotated=self.include_annotated.isChecked(), include_ok=self.include_ok.isChecked(),
+                           progress=progress, phase=self.job.record_phase, failed=self.show_batch_failure)
+            return
         settings = {"rows": self.rows.value(), "columns": self.columns.value(), "padding": self.padding.value(),
                     "keep_empty": self.keep_empty.isChecked(), "separator": self.separator.text(),
                     "outputs": tuple(LabelOutput(part, retain.currentData(), folder.currentData())
@@ -289,22 +331,50 @@ class PreprocessingPage:
     def show_result(self, result):
         directory, datasets, count, issues = result
         self.catalog.add(*datasets)
+        self.ok_candidates = None
         self.result_picker.clear()
         for dataset in datasets:
             self.result_picker.addItem(dataset.name, dataset)
         fill_table(self.details, [(item["file"], item["type"], item["detail"]) for item in issues])
         self.job.status.setText(f"已生成 {count:,} 张图片 · {len(issues):,} 条异常 · {directory}")
 
+    def show_annotation_batches(self, result):
+        self.catalog.add(*(dataset for dataset in (result.annotated, result.ok_candidates) if dataset is not None))
+        self.ok_candidates = result.ok_candidates
+        if result.annotated is not None:
+            self.result_picker.addItem(result.annotated.name, result.annotated)
+        self.update_result_actions()
+        fill_table(self.details, [(item["file"], item["type"], item["detail"]) for item in result.issues]
+                   + [(source, "已改名导出", target) for source, target in result.renamed.items()])
+        summary = (f"{ANNOTATED_BATCH} {result.annotated_count:,} 张 · {OK_CANDIDATE_BATCH} {result.ok_count:,} 张"
+                   f" · {len(result.issues):,} 条异常")
+        if result.renamed:
+            summary += f" · {len(result.renamed):,} 张已改名"
+        self.job.status.setText(f"{summary}\n{result.directory}")
+
+    def show_batch_failure(self, error):
+        if isinstance(error, AnnotationBatchCollision):
+            self.job.status.setText(f"{error}请查看下表的源路径。")
+            self.retry_batch_button.setVisible(error.flatten)
+            fill_table(self.details, [(source, "文件名冲突", f"输出：{target}\n标注：{annotation}" if annotation else
+                                      f"输出：{target}") for source, target, annotation in error.rows])
+
     def update_result_actions(self):
         has_results = self.result_picker.count() > 0
         self.result_picker.setVisible(has_results)
         self.next_button.setVisible(has_results)
         self.next_button.setEnabled(self.catalog.contains(self.result_picker.currentData()))
+        self.ok_button.setVisible(self.current_operation() == "annotation_batches"
+                                  and self.catalog.contains(self.ok_candidates))
 
     def open_result(self):
         dataset = self.result_picker.currentData()
         if self.catalog.contains(dataset):
             self.handoff(dataset, "export" if dataset.kind == "classification" else "stats")
+
+    def open_ok_candidates(self):
+        if self.catalog.contains(self.ok_candidates):
+            self.handoff(self.ok_candidates, "ok_samples")
 
     def show_candidates(self, dataset, result):
         self.candidate_dataset = dataset
