@@ -11,7 +11,7 @@ from dataset_manager.application.model_testing.models import (
 from dataset_manager.application.model_testing.prediction_executor import PredictionExecutor
 from dataset_manager.application.model_testing.result_committer import ModelResultCommitter
 from dataset_manager.application.model_testing.runner import ModelRunner
-from dataset_manager.application.model_testing.review import REVIEW_FILENAME
+from dataset_manager.application.model_testing.review import REVIEW_FILENAME, review_document
 from dataset_manager.application.model_testing.visualization import VisualizationRenderer
 from dataset_manager.application.ports.json_writer import JsonWriter
 from dataset_manager.application.ports.project_repository import ProjectRepository
@@ -34,7 +34,11 @@ class ModelTestService:
         self._predictor = PredictionExecutor(runner)
         self._labelme_builder = LabelMeDocumentBuilder()
         self._visualization_renderer = visualization_renderer
+        self._json_writer = json_writer
         self._committer = ModelResultCommitter(json_writer, visualization_renderer)
+
+    def save_review(self, path: Path, items: list[dict]) -> None:
+        self._json_writer.write(path, review_document(items))
 
     def execute(
         self,
@@ -191,7 +195,7 @@ class ModelTestService:
         review_path = visualization_root / REVIEW_FILENAME if visualization_root else None
         annotation_count = len(pending)
         if review_path is not None:
-            pending.append((review_path, {"version": 1, "images": review_items}))
+            pending.append((review_path, review_document(review_items)))
         self._committer.commit(pending, pending_visualizations)
         return ModelTestResult(
             len(records), succeeded, failed, annotation_count, skipped, cancelled=False,

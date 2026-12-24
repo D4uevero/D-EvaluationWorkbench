@@ -245,8 +245,9 @@ if ($SetupOnly) {
 
 if (-not $runtimeReady -or ($SetupOnly -and $ForceInstall)) {
     Write-Host "Installing project dependencies into $venv ..."
-    & $localPython -I -m pip show dataset-manager-local 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $legacyPackageInstalled = Invoke-Python $localPython @("-I", "-B", "-c",
+        "from importlib.metadata import distributions; print(any(distributions(name='dataset-manager-local')))")
+    if ($legacyPackageInstalled -eq "True") {
         Invoke-Python $localPython @("-I", "-m", "pip", "uninstall", "-y", "dataset-manager-local")
     }
     Invoke-Python $localPython @("-I", "-m", "pip", "install", "-c", (Join-Path $project "requirements-runtime.txt"), "-e", $project)

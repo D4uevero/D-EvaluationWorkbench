@@ -1,9 +1,8 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
-
-from dataset_manager.infrastructure.storage.json_store import AtomicJsonStore
 
 
 REVIEW_FILENAME = ".model_test_review.json"
@@ -42,13 +41,11 @@ def review_totals(items: list[dict]) -> ReviewTotals:
     )
 
 
-def save_review(path: Path, items: list[dict]) -> None:
-    AtomicJsonStore().write(path, {"version": 1, "images": items})
+def review_document(items: list[dict]) -> dict:
+    return {"version": 1, "images": items}
 
 
 def load_review(path: Path) -> list[dict]:
-    import json
-
     document = json.loads(path.read_text(encoding="utf-8"))
     if document.get("version") != 1 or not isinstance(document.get("images"), list):
         raise ValueError("评判记录格式无效")
