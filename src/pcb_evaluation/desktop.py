@@ -123,7 +123,8 @@ class EvaluationWindow(QMainWindow):
             results_layout.addWidget(progress)
         self.inference_page = InferencePage(store, results_layout, self.start_manual_evaluation,
                                             self.start_annotation_export, self.start_classification_evaluation,
-                                            self.start_saved_classification, open_defects=self.open_inference_defects)
+                                            self.start_saved_classification, open_defects=self.open_inference_defects,
+                                            records_changed=lambda: self.refresh_runs(metadata_only=True))
         self.results_index = self.evaluation_tabs.addTab(results, "推理结果")
         report, metrics_layout = self.page("指标报告", scroll=True)
         review, review_layout = self.page("缺陷复核", "按原图检查模型框和人工框。")
@@ -679,11 +680,13 @@ class EvaluationWindow(QMainWindow):
         show_skipped_manifests(self.run_warnings, skipped)
         return records
 
-    def refresh_runs(self, preferred=None):
+    def refresh_runs(self, preferred=None, *, metadata_only=False):
         records = self.list_runs()
         self.inference_page.set_runs(records, preferred)
-        completed = [run for run in records if run["status"] == "completed"]
+        visible = [run for run in records if not run["archived"]]
+        completed = [run for run in visible if run["status"] == "completed"]
         with_boxes = [run for run in completed if run["succeeded"] > run["empty"]]
+        compared_run = self.run_selector.currentData()
         for selector, choices in ((self.run_selector, completed), (self.saved_run_selector, with_boxes)):
             previous = preferred or selector.currentData()
             selector.blockSignals(True)
@@ -692,15 +695,18 @@ class EvaluationWindow(QMainWindow):
                 when = run["created_at"][:19].replace("T", " ")
                 name = Path(run["weights"]).name
                 mode = "  ·  补分类" if "source_run_id" in run else ("  ·  2×3测试文件" if run.get("tile_comparison") else "")
-                selector.addItem(f"{when}  ·  {name}  ·  {run['total']} 张{mode}", run["id"])
+                title = f"{run['display_name']}  ·  " if run["display_name"] else ""
+                selector.addItem(f"{title}{when}  ·  {name}  ·  {run['total']} 张{mode}", run["id"])
             index = selector.findData(previous)
             if selector.count():
                 selector.setCurrentIndex(max(index, 0))
-            selector.setEnabled(selector.count() > 0)
+            comparing = selector is self.run_selector and self.calculation is not None and not self.manual_calculation
+            selector.setEnabled(selector.count() > 0 and not comparing)
             selector.blockSignals(False)
         self.update_inference_controls()
-        self.change_run()
-        return records[0] if records else None
+        if not metadata_only or self.run_selector.currentData() != compared_run:
+            self.change_run()
+        return visible[0] if visible else None
 
     def change_run(self):
         run_id = self.run_selector.currentData()
@@ -708,6 +714,14 @@ class EvaluationWindow(QMainWindow):
         self.set_report(None)
         if not run_id:
             self.comparison_source.setText("暂无已完成的推理记录。")
+            if self.active_run is None:
+                self.results_button.setEnabled(False)
+                self.progress_bar.hide()
+                self.progress_settings.hide()
+                self.failures.hide()
+                for target in self.inference_counts:
+                    target.setText("—")
+                self.progress_status.setText("选择测试数据和检测权重后运行推理。")
             return
         run = self.store.status(run_id)
         mode = "裁片直接推理" if run.get("tile_comparison") else "原图六宫格推理"

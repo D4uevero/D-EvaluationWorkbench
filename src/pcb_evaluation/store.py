@@ -49,9 +49,26 @@ class Runs:
             raise FileNotFoundError("没有找到该推理记录。")
         return read_json(path)
 
+    def set_display_name(self, run_id, name):
+        self._update_record(run_id, display_name=name.strip())
+
+    def set_archived(self, run_id, archived):
+        self._update_record(run_id, archived=archived)
+
+    def _update_record(self, run_id, **changes):
+        with self.lock:
+            run = self.manifest(run_id)
+            self.validate_listing_record(run, run_id)
+            if run["status"] != "completed":
+                raise ValueError("请选择已完成的推理记录。")
+            run.update(changes)
+            write_json(self.directory(run_id) / "manifest.json", run)
+
     @staticmethod
     def summarize(run, active):
         summary = {key: run[key] for key in ("id", "source", "weights", "created_at", "status")}
+        summary["display_name"] = run.get("display_name", "")
+        summary["archived"] = run.get("archived", False)
         if not isinstance(run["weights"], str):
             raise ValueError("权重路径无效。")
         inference_settings(run.get("inference", {}))
@@ -105,7 +122,9 @@ class Runs:
         if (not isinstance(run, dict) or run.get("id") != run_id or not ID_PATTERN.fullmatch(run_id)
                 or not isinstance(run.get("created_at"), str) or not isinstance(run.get("source"), str)
                 or run.get("status") not in ("running", "completed", "failed", "interrupted")
-                or not isinstance(run.get("error", ""), str)):
+                or not isinstance(run.get("error", ""), str)
+                or not isinstance(run.get("display_name", ""), str)
+                or not isinstance(run.get("archived", False), bool)):
             raise ValueError("运行记录的编号、来源、时间或状态无效。")
         if run["status"] != "completed":
             return

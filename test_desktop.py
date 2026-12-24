@@ -112,6 +112,92 @@ def test_startup_skips_bad_manifests_and_loads_both_review_pages(tmp_path, qt_ap
         window.close()
 
 
+def test_inference_record_display_name_archive_and_restore(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.evaluation import INFERENCE
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    root = tmp_path / "runs"
+    store = Runs(root)
+    older, newest = "000000000001", "000000000002"
+    image = tmp_path / "board.png"
+    size = (20, 20)
+    Image.new("RGB", size).save(image)
+    prediction = annotation_document(image.name, size, [rectangle_shape("banmian", (1, 1, 10, 10))])
+    for day, run_id in enumerate((older, newest), 1):
+        directory = store.directory(run_id)
+        write_json(directory / "manifest.json", {
+            "id": run_id, "source": str(tmp_path), "created_at": f"2026-12-0{day}", "status": "completed",
+            "weights": "detector.pt", "weights_sha256": "test", "inference": INFERENCE, "images": [
+                {"image": image.name, "state": "ok", "boxes": 1, "size": list(size), "version": file_version(image)},
+            ],
+        })
+        write_json(directory / "predictions" / "board.json", prediction)
+    annotations = tmp_path / "annotations"
+    write_json(annotations / "board.json", prediction)
+    report = store.calculate(newest, {"annotations": str(annotations)})
+
+    window = EvaluationWindow(store)
+    try:
+        page = window.inference_page
+        assert page.runs.currentData() == newest
+        assert not page.show_archived.isChecked()
+        monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("  有标注 · 基线  ", True))
+        page.edit_name.click()
+        assert store.manifest(newest)["display_name"] == "有标注 · 基线"
+        for selector in (page.runs, window.run_selector, window.saved_run_selector):
+            assert selector.currentData() == newest
+            assert selector.currentText().startswith("有标注 · 基线")
+        assert window.report["id"] == report["id"]
+
+        page.archive.click()
+        assert store.manifest(newest)["archived"]
+        for selector in (page.runs, window.run_selector, window.saved_run_selector):
+            assert selector.currentData() == older
+            assert selector.findData(newest) == -1
+        page.archive.click()
+        assert page.runs.count() == 0
+        assert not page.edit_name.isEnabled()
+        assert not page.archive.isEnabled()
+    finally:
+        window.close()
+
+    window = EvaluationWindow(Runs(root))
+    try:
+        page = window.inference_page
+        assert not page.show_archived.isChecked()
+        assert page.runs.count() == 0
+        page.show_archived.click()
+        assert page.runs.currentData() == newest
+        assert page.runs.currentText().startswith("已归档  ·  有标注 · 基线")
+        assert page.archive.text() == "恢复记录"
+        assert window.run_selector.count() == 0
+        assert window.saved_run_selector.count() == 0
+        window.open_inference_defects()
+        assert window.report["id"] == report["id"]
+
+        page.archive.click()
+        assert window.store.manifest(newest)["archived"] is False
+        page.show_archived.click()
+        for selector in (page.runs, window.run_selector, window.saved_run_selector):
+            assert selector.count() == 1
+            assert selector.currentData() == newest
+        assert read_json(window.store.directory(newest) / "predictions" / "board.json") == prediction
+
+        def clear_name(*args, text):
+            assert text == "有标注 · 基线"
+            return "  ", True
+
+        monkeypatch.setattr(QInputDialog, "getText", clear_name)
+        page.edit_name.click()
+        assert window.store.manifest(newest)["display_name"] == ""
+        assert page.runs.currentText().startswith("2026-12-02")
+    finally:
+        window.close()
+
+
 def test_detection_report_keeps_category_filter_and_feedback_in_sync(tmp_path, qt_app):
     from PySide6.QtCore import QItemSelectionModel
     from PySide6.QtWidgets import QPushButton
