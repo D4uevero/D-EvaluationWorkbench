@@ -33,15 +33,12 @@ class MainWindow(QMainWindow):
         annotation_service: AnnotationService,
         preprocessing_controller: PreprocessingController,
         model_test_service: ModelTestService,
-        *,
-        open_in_workbench=None,
     ) -> None:
         super().__init__()
         self._project_service = project_service
         self._dataset_service = dataset_service
         self._scan_service = scan_service
         self._scan_workers: set[ScanWorker] = set()
-        self._open_in_workbench = open_in_workbench
         self._theme = Theme.LIGHT
         self.setWindowTitle("Dataset Manager")
         self.resize(1180, 760)
@@ -71,43 +68,31 @@ class MainWindow(QMainWindow):
         self._home.add_dataset_requested.connect(self._add_dataset)
         self._home.refresh_dataset_requested.connect(self._refresh_dataset)
         self._home.dataset_order_changed.connect(self._reorder_datasets)
-        self._stack.addWidget(self._home)
-        self._image_browser = ImageBrowserPage(
-            self._project_service, image_service, annotation_service
-        )
-        self._stack.addWidget(self._image_browser)
+        self._image_browser = ImageBrowserPage(self._project_service, image_service, annotation_service)
         self._preprocessing = PreprocessingPage(
             self._project_service, preprocessing_controller
         )
-        self._stack.addWidget(self._preprocessing)
         self._model_test = ModelTestPage(self._project_service, model_test_service)
-        self._stack.addWidget(self._model_test)
+        pages = (
+            ("项目首页", self._home, None),
+            ("图片浏览", self._image_browser, None),
+            ("数据预处理", self._preprocessing, self._open_preprocessing),
+            ("模型测试", self._model_test, self._open_model_test),
+            ("系统设置", self._placeholder("系统设置"), None),
+        )
 
         button_group = QButtonGroup(self)
         button_group.setExclusive(True)
-        for index, name in enumerate(("项目首页", "图片浏览", "数据预处理", "模型测试", "系统设置")):
+        for name, page, activate in pages:
+            self._stack.addWidget(page)
             button = QPushButton(name)
             button.setCheckable(True)
             button_group.addButton(button)
             side_layout.addWidget(button)
-            if index == 0:
+            if page is self._home:
                 button.setChecked(True)
-                button.clicked.connect(lambda: self._stack.setCurrentIndex(0))
-            elif index == 1:
-                button.clicked.connect(lambda checked=False: self._stack.setCurrentIndex(1))
-            elif index == 2:
-                button.clicked.connect(self._open_preprocessing)
-            elif index == 3:
-                button.clicked.connect(self._open_model_test)
-            else:
-                page = self._placeholder(name)
-                self._stack.addWidget(page)
-                button.clicked.connect(lambda checked=False, i=index: self._stack.setCurrentIndex(i))
+            button.clicked.connect(activate or (lambda checked=False, tab=page: self._stack.setCurrentWidget(tab)))
         side_layout.addStretch()
-        if open_in_workbench is not None:
-            workbench_button = QPushButton("所选数据集进入 PCB 工作台")
-            workbench_button.clicked.connect(self._handoff_dataset)
-            side_layout.addWidget(workbench_button)
         theme_button = QPushButton("切换深色 / 浅色")
         theme_button.clicked.connect(self._toggle_theme)
         side_layout.addWidget(theme_button)
@@ -120,22 +105,6 @@ class MainWindow(QMainWindow):
         return any(worker.isRunning() for worker in self._scan_workers) or (
             self._preprocessing.has_active_task() or self._model_test.has_active_task()
         )
-
-    def _handoff_dataset(self) -> None:
-        if self.has_active_tasks():
-            QMessageBox.information(self, "任务正在运行", "请等待当前任务完成后再切换工作台。")
-            return
-        project_id, dataset_id = self._home.selected_dataset_context()
-        if not project_id or not dataset_id:
-            QMessageBox.information(self, "请选择数据集", "请在项目首页选择一个数据集。")
-            return
-        try:
-            dataset = self._project_service.get_project(project_id).find_dataset(dataset_id)
-            self._open_in_workbench(dataset)
-        except (OSError, KeyError, ValueError) as error:
-            QMessageBox.warning(self, "数据集交接失败", str(error))
-            return
-        self.close()
 
     @staticmethod
     def _placeholder(name: str) -> QWidget:
@@ -157,13 +126,17 @@ class MainWindow(QMainWindow):
         del checked
         project_id, dataset_id = self._home.selected_dataset_context()
         self._preprocessing.set_dataset(project_id, dataset_id)
-        self._stack.setCurrentIndex(2)
+        self._stack.setCurrentWidget(self._preprocessing)
 
     def _open_model_test(self, checked: bool = False) -> None:
         del checked
         project_id, dataset_id = self._home.selected_dataset_context()
         self._model_test.set_dataset(project_id, dataset_id)
-        self._stack.setCurrentIndex(3)
+        self._stack.setCurrentWidget(self._model_test)
+
+    def _reload_sources(self) -> None:
+        self._image_browser.reload_sources()
+        self._model_test.reload_sources()
 
     def _create_project(self) -> None:
         name, accepted = QInputDialog.getText(self, "创建项目", "项目名称：")
@@ -175,8 +148,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "创建失败", str(error))
             return
         self._home.refresh()
-        self._image_browser.reload_sources()
-        self._model_test.reload_sources()
+        self._reload_sources()
 
     def _add_dataset(self, project_id: str) -> None:
         _, insert_after_dataset_id = self._home.selected_dataset_context()
@@ -204,7 +176,7 @@ class MainWindow(QMainWindow):
         except KeyError:
             QMessageBox.warning(self, "数据集不存在", "所选数据集已不存在，请刷新页面。")
             self._home.refresh()
-            self._image_browser.reload_sources()
+            self._reload_sources()
             return
         worker = ScanWorker(
             self._scan_service,
@@ -236,8 +208,7 @@ class MainWindow(QMainWindow):
         def succeeded(result: object) -> None:
             progress.close()
             self._home.refresh(getattr(result, "dataset_id", None))
-            self._image_browser.reload_sources()
-            self._model_test.reload_sources()
+            self._reload_sources()
             issue_count = getattr(result, "issue_count", 0)
             QMessageBox.information(
                 self,
@@ -280,8 +251,7 @@ class MainWindow(QMainWindow):
         except (OSError, KeyError, ValueError) as error:
             QMessageBox.warning(self, "数据集排序失败", str(error))
             self._home.refresh(selected_dataset_id)
-        self._image_browser.reload_sources()
-        self._model_test.reload_sources()
+        self._reload_sources()
 
     def _delete_project(self, project_id: str) -> None:
         try:
@@ -308,8 +278,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "删除失败", str(error))
             return
         self._home.refresh()
-        self._image_browser.reload_sources()
-        self._model_test.reload_sources()
+        self._reload_sources()
         QMessageBox.information(
             self,
             "删除完成",
@@ -326,7 +295,7 @@ class MainWindow(QMainWindow):
         except KeyError:
             QMessageBox.warning(self, "数据集不存在", "所选数据集已不存在，页面将刷新。")
             self._home.refresh()
-            self._image_browser.reload_sources()
+            self._reload_sources()
             return
         answer = QMessageBox.question(
             self,
@@ -349,8 +318,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "删除失败", str(error))
             return
         self._home.refresh()
-        self._image_browser.reload_sources()
-        self._model_test.reload_sources()
+        self._reload_sources()
         message = f"数据集“{dataset.name}”的管理信息已删除。\n外部数据文件未修改。"
         if result.cache_cleanup_warning:
             message += f"\n\n{result.cache_cleanup_warning}"

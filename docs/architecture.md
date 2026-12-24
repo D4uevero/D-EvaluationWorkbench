@@ -4,7 +4,9 @@
 
 PCB 主窗口负责页面导航和任务协调。`DetectionReportPages` 管理检测报告、按类别和缺陷类型筛选、图片预览及报告导出。选中的缺陷通过回调写入补充清单。
 
-`pcb_evaluation.project_manager` 负责装配项目管理窗口，并在交接时校验 LabelMe 格式、转换数据集目录。主窗口接收工作台自己的数据集模型并登记。Dataset Manager 通过回调交接所选数据集，也可独立启动。
+`pcb_evaluation.project_manager` 读取 Dataset Manager 的项目登记，提供 LabelMe 数据集选择并转换目录。主窗口接收工作台自己的数据集模型并登记。
+
+工作台的图片浏览和标注编辑由 `CatalogPage` 管理。`labelme_ui` 提供共用画布、矩形交互和文件信息组件，工作台和独立 Dataset Manager 分别接入自己的扫描和标注存储。
 
 `tests/test_architecture.py` 检查两个应用的导入边界，以及 Dataset Manager 的分层依赖方向。
 

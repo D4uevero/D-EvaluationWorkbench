@@ -4,8 +4,9 @@
 src/pcb_evaluation/         # PCB 数据与评估工作台
 ├── desktop.py              # 主窗口、页面导航、后台任务协调
 ├── detection_report_pages.py  # 检测指标、缺陷复核和补充样本选择
-├── project_manager.py      # 项目管理窗口接入与数据集模型转换
+├── project_manager.py      # 读取项目登记并导入 LabelMe 数据集
 └── …                       # 数据处理、评估、导出及对应页面
+src/labelme_ui/              # 共用标注画布、图片视口和文件信息组件
 src/dataset_manager/
 ├── domain/                 # 纯模型、枚举、领域规则
 ├── application/            # 用例服务与抽象端口

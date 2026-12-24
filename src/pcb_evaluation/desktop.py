@@ -16,7 +16,7 @@ from .classification import ROUTES
 from .classification_report import calculate_classification_report
 from .classification_ui import ClassificationReportDialog, configure_classifiers, default_models, editable_models
 from .catalog_page import CatalogPage
-from .dataset_catalog import Dataset, DatasetCatalog
+from .dataset_catalog import DatasetCatalog
 from .dataset_stats_page import DatasetStatsPage
 from .detection_report_pages import DetectionReportPages
 from .evaluation import INFERENCE, MATCH_IOU, REPORT_VERSION
@@ -31,7 +31,7 @@ from .ok_split_page import OkSplitPage
 from .paths import configure_runtime, default_run_dir
 from .processing_pages import FormatExportPage, PreannotationPage, PreprocessingPage
 from .production_page import ProductionPage
-from .project_manager import create_project_manager
+from .project_manager import choose_project_dataset
 from .qt_widgets import (
     ALIGN, PathField, WorkProgress, button, card, fill_table, inference_caption, label, metric_tile,
     show_skipped_manifests, table,
@@ -52,7 +52,6 @@ class EvaluationWindow(QMainWindow):
         runtime = store.root.parent
         output = runtime / "dataset-outputs"
         self.catalog = CatalogController(DatasetCatalog(runtime / "datasets.json"))
-        self.project_manager = None
         self.feedback_queue = FeedbackQueue(runtime / "supplemental-data" / "evaluation-feedback.json")
         self.closing = False
         self.active_run = None
@@ -87,7 +86,8 @@ class EvaluationWindow(QMainWindow):
         catalog_layout = QVBoxLayout(catalog)
         catalog_layout.setContentsMargins(14, 12, 14, 12)
         catalog_layout.setSpacing(8)
-        self.catalog_page = CatalogPage(catalog_layout, self.catalog, self.tasks, self.dataset_handoff)
+        self.catalog_page = CatalogPage(catalog_layout, self.catalog, self.tasks, self.dataset_handoff,
+                                        import_project=self.import_project_dataset)
         self.catalog_tab = self.management_tabs.addTab(catalog, "图片与标注")
         preannotation, preannotation_layout = self.page(scroll=True)
         self.preannotation_page = PreannotationPage(preannotation_layout, self.catalog, self.tasks, output, self.browse_dataset)
@@ -209,39 +209,19 @@ class EvaluationWindow(QMainWindow):
             layout.addWidget(item)
         self.navigation.button(0).setChecked(True)
         layout.addStretch()
-        layout.addWidget(button("项目管理与模型测试", self.open_project_manager, "nav"))
         return sidebar
 
-    def open_project_manager(self):
-        if self.tasks.has_work():
-            QMessageBox.information(self, "任务正在运行", "请等待工作台的后台任务完成后再打开项目管理。")
-            return
-        if self.project_manager is None:
-            try:
-                manager = create_project_manager(self.open_project_dataset)
-            except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "项目管理打开失败", str(error))
+    def import_project_dataset(self):
+        try:
+            dataset = choose_project_dataset(self)
+            if dataset is None:
                 return
-            manager.setParent(self, Qt.WindowType.Window)
-            manager.setWindowModality(Qt.WindowModality.WindowModal)
-            manager.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            manager.destroyed.connect(self.project_manager_closed)
-            self.project_manager = manager
-        self.project_manager.show()
-        self.project_manager.raise_()
-        self.project_manager.activateWindow()
-
-    def project_manager_closed(self, *_args):
-        self.project_manager = None
-        if self.isVisible() and not self.closing:
-            self.raise_()
-            self.activateWindow()
-
-    def open_project_dataset(self, dataset: Dataset):
-        existing = self.catalog.catalog.entries.get(dataset.key)
-        if existing is None:
-            self.catalog.add(dataset)
-        self.browse_dataset(existing or dataset)
+            existing = self.catalog.catalog.entries.get(dataset.key)
+            if existing is None:
+                self.catalog.add(dataset)
+            self.browse_dataset(existing or dataset)
+        except (OSError, KeyError, ValueError) as error:
+            QMessageBox.warning(self, "导入项目数据集失败", str(error))
 
     def group(self):
         page = QWidget()
@@ -875,10 +855,6 @@ class EvaluationWindow(QMainWindow):
 
     def closeEvent(self, event):
         if not self.closing:
-            if self.project_manager is not None and self.project_manager.isVisible():
-                if not self.project_manager.close():
-                    event.ignore()
-                    return
             names = self.tasks.active_names()
             if names:
                 jobs = "\n".join(names)

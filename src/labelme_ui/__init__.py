@@ -1,0 +1,1 @@
+"""Shared LabelMe annotation widgets."""

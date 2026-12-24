@@ -24,58 +24,50 @@ def qt_app(tmp_path, monkeypatch):
     return QApplication.instance() or QApplication([])
 
 
-def test_project_manager_handoff_registers_dataset_once(tmp_path, qt_app, monkeypatch):
-    from PySide6.QtCore import QCoreApplication, QEvent
+def test_catalog_imports_an_existing_project_dataset_once(tmp_path, qt_app, monkeypatch):
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QComboBox, QDialog, QPushButton
+
     from dataset_manager.domain.models.project import Dataset, Project, TaskType
     from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
     from pcb_evaluation.desktop import EvaluationWindow
 
     runtime = tmp_path / "runtime"
     monkeypatch.setenv("DATASET_MANAGER_HOME", str(runtime))
-    source = tmp_path / "images"
-    source.mkdir()
-    image = source / "board.png"
-    Image.new("RGB", (8, 8)).save(image)
-    project = Project.create("Project")
-    dataset = Dataset.create("Board", str(source), str(source), str(source), TaskType.OBJECT_DETECTION)
-    project.datasets.append(dataset)
+    folder = tmp_path / "data"
+    (folder / "images").mkdir(parents=True)
+    (folder / "labels").mkdir()
+    Image.new("RGB", (20, 10)).save(folder / "images" / "board.png")
+    write_json(folder / "labels" / "board.json", {"shapes": []})
+    project = Project.create("项目甲")
+    project.datasets.append(Dataset.create("相机 A", str(folder), "images", "labels", TaskType.OBJECT_DETECTION))
     JsonProjectRepository(runtime / "Projects").save(project)
 
+    def choose(dialog):
+        assert dialog.windowTitle() == "从项目导入数据集"
+        assert [picker.currentText() for picker in dialog.findChildren(QComboBox)] == ["项目甲", "相机 A"]
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", choose)
     window = EvaluationWindow(Runs(runtime / "runs"))
     try:
-        window.show()
-        launch = next(item for item in window.findChildren(QPushButton)
-                      if item.text() == "项目管理与模型测试")
-        browser = window.catalog_page
+        page = window.catalog_page
+        assert all(item.text() != "项目管理与模型测试" for item in window.findChildren(QPushButton))
+        opener = next(item for item in page.panel.findChildren(QPushButton) if item.text() == "从项目导入…")
         for _ in range(2):
-            launch.click()
-            manager = window.project_manager
-            assert manager.isVisible()
-            assert manager._home.selected_dataset_context() == (project.id, dataset.id)
-            handoff = next(item for item in manager.findChildren(QPushButton)
-                           if item.text() == "所选数据集进入 PCB 工作台")
-            handoff.click()
-            assert not manager.isVisible()
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            opener.click()
             for _ in range(100):
-                if browser.job.pending is None:
+                if page.job.pending is None:
                     break
                 QTest.qWait(20)
-            assert browser.job.pending is None
+            assert page.job.pending is None
             assert len(window.catalog.catalog.entries) == 1
-        registered = browser.picker.currentData()
-        assert registered.root == str(source.resolve()) and registered.name == dataset.name
-        assert browser.counter.text() == "1 / 1"
-        assert image.is_file()
+        assert page.current.image == "images/board.png"
+        assert page.current.annotation == "labels/board.json"
+        page.category.setCurrentIndex(page.category.findText("异常项图片"))
+        assert page.current.image == "images/board.png"
     finally:
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         window.close()
-        window.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        qt_app.processEvents()
-        assert qt_app.activeModalWidget() is None
 
 
 def test_startup_skips_bad_manifests_and_loads_both_review_pages(tmp_path, qt_app):
@@ -727,6 +719,87 @@ def test_preannotation_review_skips_confirmed_and_resumes_after_reopen(tmp_path,
                 break
             QTest.qWait(20)
         assert stats.pending is None
+    finally:
+        window.close()
+
+
+def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox
+
+    from pcb_evaluation import catalog_page
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    source = tmp_path / "dataset"
+    source.mkdir()
+    size = (1000, 800)
+    for name in ("board-a.png", "board-b.png"):
+        Image.new("RGB", size).save(source / name)
+    shapes = [
+        {**rectangle_shape("old", (440, 350, 480, 385)), "custom": {"keep": True}},
+        rectangle_shape("other", (510, 410, 550, 450)),
+    ]
+    sidecar = source / "board-a.json"
+    write_json(sidecar, {**annotation_document("board-a.png", size, shapes), "owner": "operator"})
+    write_json(source / "board-b.json", annotation_document("board-b.png", size, [shapes[0]]))
+    actions = []
+
+    class RenameMenu(QMenu):
+        def exec(self, _position):
+            actions.extend(action.text() for action in self.actions())
+            return self.actions()[0]
+
+    monkeypatch.setattr(catalog_page, "QMenu", RenameMenu)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("新标签", True))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        page = window.catalog_page
+        dataset = Dataset.from_paths(source)
+        page.controller.add(dataset)
+        page.picker.select(dataset)
+        page.scanned(scan_labelme(dataset))
+        page.category.setCurrentIndex(page.category.findData("old"))
+        QTest.qWait(30)
+        page.viewport.zoom_at(3)
+        canvas = page.canvas
+        horizontal, vertical = page.viewport.horizontalScrollBar(), page.viewport.verticalScrollBar()
+
+        def at_image(x, y):
+            left, top, scale, *_ = canvas._target_geometry()
+            return QPoint(round(left + x * scale), round(top + y * scale))
+
+        for mouse_button in (Qt.MouseButton.MiddleButton, Qt.MouseButton.LeftButton):
+            start = at_image(500, 400)
+            end = start + QPoint(28, 20)
+            prior = horizontal.value(), vertical.value()
+            QTest.mousePress(canvas, mouse_button, pos=start)
+            QTest.mouseMove(canvas, end)
+            QTest.mouseRelease(canvas, mouse_button, pos=end)
+            assert horizontal.value() < prior[0] and vertical.value() < prior[1]
+        view = canvas.zoom_percent, horizontal.value(), vertical.value()
+
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=at_image(460, 370))
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, pos=at_image(530, 430))
+        QTest.mouseClick(canvas, Qt.MouseButton.RightButton, pos=at_image(530, 430))
+        assert actions == ["批量修改标签（2 个）", "删除矩形（2 个）"]
+        assert page.current.image == "board-a.png" and page.category.currentText() == "全部图片"
+        assert page.category.findData("新标签") >= 0
+        assert (canvas.zoom_percent, horizontal.value(), vertical.value()) == view
+        saved = read_json(sidecar)
+        assert saved["owner"] == "operator"
+        assert saved["shapes"] == [{**shape, "label": "新标签"} for shape in shapes]
+        assert read_json(source / "board-b.json")["shapes"] == [shapes[0]]
+
+        canvas.setFocus()
+        QTest.keyClick(canvas, Qt.Key.Key_Delete)
+        assert read_json(sidecar)["shapes"] == []
+        assert (canvas.zoom_percent, horizontal.value(), vertical.value()) == view
     finally:
         window.close()
 

@@ -1,6 +1,6 @@
 # Dataset Manager
 
-本页面记录原 Dataset Manager 的功能说明。合并后的项目通过 PCB 工作台左侧「项目管理与模型测试」打开这些页面，也可通过项目虚拟环境执行 `python -m dataset_manager` 独立启动。共同运行环境、入口与测试命令以[项目 README](../README.md)为准。
+Dataset Manager 独立提供项目登记、图片浏览、预处理和模型测试。PCB 工作台可以通过「数据管理 → 图片与标注 → 从项目导入…」打开这里登记的 LabelMe 数据集。工作台的操作说明见[项目 README](../README.md)。
 
 面向 Windows 的本地离线视觉数据集管理工具。当前仓库已完成基础架构和 LabelMe 完整扫描闭环：四层模块、PySide6 主窗口、主题切换、项目管理、安全 JSON 存储、路径管理、LabelMe 只读解析器、后台扫描、取消和不可变扫描缓存。
 
@@ -42,16 +42,8 @@
 
 ## 克隆后直接运行（Windows）
 
-电脑只需预先安装一次 64 位 Python 3.10–3.13，推荐 Python 3.12。克隆仓库后：
-
-1. 双击根目录的 `run.bat`。
-2. 首次运行会自动在项目内创建 `.venv`、检测 NVIDIA 驱动支持的 CUDA 版本，并安装对应的 CUDA PyTorch；没有兼容 NVIDIA GPU 时自动安装 CPU 版。首次下载 CUDA 运行库所需时间和磁盘空间较多，需要能够访问 Python 软件包源。
-3. 安装完成后软件自动启动；以后双击 `run.bat` 会直接复用环境。
-4. 当 `pyproject.toml` 或 `requirements-runtime.txt` 发生变化时，启动器会自动重新同步依赖。
-
-如果只想提前安装环境而不启动软件，可双击 `setup_environment.bat`。`.venv`、运行数据和缓存均已加入 Git 忽略列表，不会污染代码仓库。
-
-请不要直接运行其他 Python/Conda 环境中注册的 `dataset-manager` 命令；该命令可能指向全局解释器，无法使用项目 `.venv` 中的 Ultralytics。模型测试页会显示当前 Python 解释器和推理后端状态。正常启动方式始终是双击项目根目录的 `run.bat`，或执行 `.venv\Scripts\python.exe -m dataset_manager`。
+1. 首次使用时双击 `setup_environment.bat`。脚本创建项目 `.venv`，并根据 NVIDIA 驱动安装 CUDA 或 CPU 版 PyTorch。
+2. 在项目根目录执行 `.\.venv\Scripts\python.exe -m dataset_manager` 启动 Dataset Manager。模型测试页会显示实际使用的 Python 解释器和推理后端状态。
 
 启动器当前支持 `cu132`、`cu128` 和 `cpu` 三种 PyTorch 后端，默认根据 `nvidia-smi` 自动选择。需要手动指定时，可在 PowerShell 中设置环境变量后重新同步：
 
