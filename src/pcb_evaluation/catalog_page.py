@@ -7,8 +7,8 @@ from PIL import Image
 from PySide6.QtCore import QSignalBlocker, QStringListModel, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QInputDialog, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
 )
 
 from labelme_ui.file_info import FileInfoView
@@ -63,6 +63,42 @@ class CategoryPicker(QComboBox):
 
     def wheelEvent(self, event):
         event.ignore()
+
+
+class AnnotationLabelDialog(QDialog):
+    def __init__(self, parent, title, prompt, labels, default=""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        layout = QVBoxLayout(self)
+        self.combo = QComboBox()
+        self.combo.setEditable(True)
+        self.combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(26)
+        self.combo.addItems(labels)
+        self.combo.setCurrentIndex(-1)
+        self.combo.setEditText(default)
+        editor = self.combo.lineEdit()
+        editor.setPlaceholderText("搜索已有标签或输入新标签")
+        completer = self.combo.completer()
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.popup().setObjectName("comboCompletions")
+
+        caption = label(prompt, "fieldLabel")
+        caption.setBuddy(self.combo)
+        layout.addWidget(caption)
+        layout.addWidget(self.combo)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        confirm.setEnabled(bool(default.strip()))
+        self.combo.editTextChanged.connect(lambda text: confirm.setEnabled(bool(text.strip())))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        editor.setFocus()
+        editor.selectAll()
 
 
 class CatalogPage:
@@ -664,6 +700,12 @@ class CatalogPage:
         if self.image_revision is None or file_version(self.image_path) != self.image_revision:
             raise ValueError("原图已发生变化，请重新扫描。")
 
+    def choose_annotation_label(self, title, prompt, default=""):
+        labels = [value for row in range(self.category.count())
+                  if isinstance(value := self.category.itemData(row), str)]
+        dialog = AnnotationLabelDialog(self.panel, title, prompt, labels, default)
+        return dialog.combo.currentText().strip() if dialog.exec() == QDialog.DialogCode.Accepted else ""
+
     def rename_shape(self, index=None):
         indices = self.canvas.selected_shape_indices if index is None else (index,)
         if self.document is None or self.current.ambiguous or not indices:
@@ -671,10 +713,9 @@ class CatalogPage:
         labels = {str(self.document["shapes"][row].get("label", "")) for row in indices}
         default = next(iter(labels)) if len(labels) == 1 else ""
         title = "修改标签" if len(indices) == 1 else "批量修改标签"
-        prompt = "标签名称" if len(indices) == 1 else f"将选中的 {len(indices)} 个标注改为同一个标签："
-        name, ok = QInputDialog.getText(self.panel, title, prompt, text=default)
-        name = name.strip()
-        if not ok or not name or labels == {name}:
+        prompt = "标签名称" if len(indices) == 1 else f"将选中的 {len(indices)} 个标注改为同一个标签"
+        name = self.choose_annotation_label(title, prompt, default)
+        if not name or labels == {name}:
             return
         document = deepcopy(self.document)
         for row in indices:
@@ -703,12 +744,12 @@ class CatalogPage:
 
     def add_rectangle(self, points):
         self.set_drawing(False)
-        name, ok = QInputDialog.getText(self.panel, "新增矩形", "标签名称")
-        if ok and name.strip():
+        name = self.choose_annotation_label("新增矩形", "标签名称")
+        if name:
             document = deepcopy(self.document) if self.document else annotation_document(
                 Path(self.current.image).name, self.image_size, []
             )
-            document["shapes"].append({"shape_type": "rectangle", "label": name.strip(), "points": points,
+            document["shapes"].append({"shape_type": "rectangle", "label": name, "points": points,
                                        "flags": {}, "group_id": None})
             self.save(document)
 

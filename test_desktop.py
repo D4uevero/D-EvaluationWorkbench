@@ -793,7 +793,7 @@ def test_preannotation_review_skips_confirmed_and_resumes_after_reopen(tmp_path,
 def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, qt_app, monkeypatch):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QInputDialog, QMenu, QMessageBox
+    from PySide6.QtWidgets import QDialog, QMenu, QMessageBox
 
     from pcb_evaluation import catalog_page
     from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
@@ -811,7 +811,8 @@ def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, 
     ]
     sidecar = source / "board-a.json"
     write_json(sidecar, {**annotation_document("board-a.png", size, shapes), "owner": "operator"})
-    write_json(source / "board-b.json", annotation_document("board-b.png", size, [shapes[0]]))
+    other_shapes = [rectangle_shape("hidden;edge", (440, 350, 480, 385))]
+    write_json(source / "board-b.json", annotation_document("board-b.png", size, other_shapes))
     actions = []
 
     class RenameMenu(QMenu):
@@ -819,8 +820,15 @@ def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, 
             actions.extend(action.text() for action in self.actions())
             return self.actions()[0]
 
+    def enter_new_label(dialog):
+        assert dialog.windowTitle() == "批量修改标签"
+        assert dialog.combo.findText("hidden;edge") >= 0
+        assert dialog.combo.currentText() == ""
+        dialog.combo.setEditText("新标签")
+        return QDialog.DialogCode.Accepted
+
     monkeypatch.setattr(catalog_page, "QMenu", RenameMenu)
-    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("新标签", True))
+    monkeypatch.setattr(catalog_page.AnnotationLabelDialog, "exec", enter_new_label)
     monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
 
     window = EvaluationWindow(Runs(tmp_path / "runs"))
@@ -861,7 +869,7 @@ def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, 
         saved = read_json(sidecar)
         assert saved["owner"] == "operator"
         assert saved["shapes"] == [{**shape, "label": "新标签"} for shape in shapes]
-        assert read_json(source / "board-b.json")["shapes"] == [shapes[0]]
+        assert read_json(source / "board-b.json")["shapes"] == other_shapes
 
         canvas.setFocus()
         QTest.keyClick(canvas, Qt.Key.Key_Delete)
@@ -874,7 +882,7 @@ def test_catalog_batch_rename_and_pan_keep_the_current_image_and_view(tmp_path, 
 def test_catalog_shortcuts_edit_and_recycle_only_the_current_annotation(tmp_path, qt_app, monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QInputDialog, QMessageBox
+    from PySide6.QtWidgets import QDialog, QMessageBox
 
     from pcb_evaluation import catalog_page
     from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
@@ -885,24 +893,35 @@ def test_catalog_shortcuts_edit_and_recycle_only_the_current_annotation(tmp_path
     images, labels = source / "images", source / "labels"
     images.mkdir(parents=True)
     labels.mkdir()
-    for name in ("board-a.png", "board-b.png"):
+    for name in ("board-a.png", "board-b.png", "board-c.png"):
         Image.new("RGB", (100, 80)).save(images / name)
     polygon = {"label": "contour", "shape_type": "polygon", "points": [[32, 34], [46, 34], [39, 49]]}
     shapes = [rectangle_shape("banmian;a", (3, 3, 14, 15)), rectangle_shape("banmian;b", (16, 3, 28, 15)), polygon]
     sidecar = labels / "board-a.json"
     write_json(sidecar, annotation_document("board-a.png", (100, 80), shapes))
+    write_json(labels / "board-c.json", annotation_document(
+        "board-c.png", (100, 80), [rectangle_shape("banmian;updated", (3, 3, 14, 15))],
+    ))
     dataset = Dataset.from_paths(source, images="images", annotations="labels")
     recycled = tmp_path / "recycled.json"
     questions, warnings = [], []
+    label_prompts = []
     answer = QMessageBox.StandardButton.Yes
 
     def confirm(_parent, title, *_args):
         questions.append(title)
         return answer
 
+    def select_existing_label(dialog):
+        label_prompts.append((dialog.windowTitle(), dialog.combo.currentText()))
+        index = dialog.combo.findText("banmian;updated")
+        assert index >= 0
+        dialog.combo.setCurrentIndex(index)
+        return QDialog.DialogCode.Accepted
+
     monkeypatch.setattr(QMessageBox, "question", confirm)
     monkeypatch.setattr(QMessageBox, "warning", lambda _parent, title, *_: warnings.append(title))
-    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("banmian;updated", True))
+    monkeypatch.setattr(catalog_page.AnnotationLabelDialog, "exec", select_existing_label)
     monkeypatch.setattr(catalog_page, "recycle_file", lambda path: path.rename(recycled))
 
     window = EvaluationWindow(Runs(tmp_path / "runs"))
@@ -971,8 +990,32 @@ def test_catalog_shortcuts_edit_and_recycle_only_the_current_annotation(tmp_path
         assert read_json(sidecar)["shapes"][0]["label"] == "banmian;updated"
         assert not (images / "board-a.json").exists()
         assert "异常项：0" in page.details.toPlainText()
+        assert label_prompts == [("修改标签", "banmian;a"), ("新增矩形", "")]
     finally:
         window.close()
+
+
+def test_catalog_annotation_label_dialog_matches_substrings_and_accepts_new_labels(qt_app):
+    from PySide6.QtWidgets import QDialogButtonBox
+
+    from pcb_evaluation.catalog_page import AnnotationLabelDialog
+
+    dialog = AnnotationLabelDialog(None, "新增矩形", "标签名称", ["banmian;yiwu", "hanmian;weld"])
+    try:
+        combo = dialog.combo
+        confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+        assert combo.currentIndex() == -1 and not confirm.isEnabled()
+        completer = combo.completer()
+        completer.setCompletionPrefix("YIW")
+        matches = completer.completionModel()
+        assert matches.rowCount() == 1
+        assert matches.index(0, 0).data() == "banmian;yiwu"
+        combo.setEditText("  ")
+        assert not confirm.isEnabled()
+        combo.setEditText("banmian;new")
+        assert confirm.isEnabled() and combo.findText("banmian;new") == -1
+    finally:
+        dialog.close()
 
 
 def test_window_waits_for_active_dataset_scan_after_confirming_exit(tmp_path, qt_app, monkeypatch):
