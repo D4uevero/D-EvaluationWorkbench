@@ -18,6 +18,8 @@ from .dataset_stats_page import ISSUE_NAMES
 from .file_io import file_version, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .ok_samples import recycle_file
+from .pinyin_rename import apply_pinyin_rename, prepare_pinyin_rename
+from .pinyin_rename_dialog import PinyinRenameDialog, show_pinyin_result
 from .qt_widgets import button, fill_table, image_shortcuts, label, table
 from .training_export import source_file
 from .xanylabeling import annotation_document, paired_image
@@ -122,9 +124,11 @@ class CatalogPage:
         self.remove.setToolTip("从当前标注中删除选中的矩形框")
         self.remove_json = button("删除 JSON (E)", self.recycle_annotation, "catalogDeleteJson")
         self.remove_json.setToolTip("将当前图片的标注 JSON 移入回收站")
+        self.pinyin_rename = button("文件名转拼音", self.preview_pinyin_rename)
+        self.pinyin_rename.setToolTip("预览当前图片或整个数据集的文件名、标注 JSON 和 imagePath 改名")
         self.confirm_button = button("确认当前标注", self.confirm)
         self.confirm_button.hide()
-        for control in (self.draw, self.rename, self.remove, self.remove_json):
+        for control in (self.draw, self.rename, self.remove, self.remove_json, self.pinyin_rename):
             tools.addWidget(control)
         tools.addStretch()
         boxes = QCheckBox("标注框")
@@ -299,7 +303,7 @@ class CatalogPage:
         self.start_scan()
         self.job.status.setText(f"已取消登记「{dataset.name}」")
 
-    def start_scan(self, *_signal):
+    def start_scan(self, *_signal, selected_image=None):
         dataset = self.picker.currentData()
         if dataset is None or self.review_key != dataset.key:
             self.review_key = self.review_images = None
@@ -321,20 +325,21 @@ class CatalogPage:
             self.filter()
         self.preprocess.setEnabled(False)
         self.statistics.setEnabled(False)
-        self.job.start("正在扫描图片与 JSON…", scan_labelme, lambda result: self.scanned_dataset(dataset, result), dataset,
+        self.job.start("正在扫描图片与 JSON…", scan_labelme,
+                       lambda result: self.scanned_dataset(dataset, result, selected_image), dataset,
                        progress=self.job.progress.record, workers=4)
 
-    def scanned_dataset(self, dataset, result):
+    def scanned_dataset(self, dataset, result, selected_image=None):
         if self.picker.currentData() != dataset:
             self.start_scan()
             return
-        self.scanned(result, resume_review=self.review_key is not None)
+        self.scanned(result, resume_review=self.review_key is not None and selected_image is None,
+                     selected_image=selected_image)
 
-    def scanned(self, result, *, resume_review=False, after_image=None):
+    def scanned(self, result, *, resume_review=False, after_image=None, selected_image=None):
         self.scan = result
         dataset = self.picker.currentData()
         self.scan_key = dataset.key if dataset else None
-        selected_image = None
         if self.review_key is not None:
             pending, status = self.review_progress()
             if resume_review and pending:
@@ -347,6 +352,46 @@ class CatalogPage:
         self.issue_button.setText(f"配对异常 ({len(result.issues):,})…")
         self.job.progress.hide()
         self.job.status.setText(status)
+
+    def preview_pinyin_rename(self):
+        dataset = self.picker.currentData()
+        if dataset is None or self.scan is None:
+            return
+        current = self.current.image if self.current else None
+        previous_status = self.job.status.text()
+        self.job.start("正在检查拼音改名范围…", prepare_pinyin_rename,
+                       lambda preview: self.confirm_pinyin_rename(dataset, preview, previous_status), dataset, current,
+                       progress=self.job.progress.record)
+
+    def confirm_pinyin_rename(self, dataset, preview, previous_status):
+        self.job.progress.hide()
+        self.job.status.setText(previous_status)
+        if self.picker.currentData() != dataset:
+            self.start_scan()
+            return
+        dialog = PinyinRenameDialog(self.panel, preview)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        log_dir = self.controller.catalog.path.parent / "rename-logs"
+        self.job.start("正在应用拼音改名…", apply_pinyin_rename,
+                       lambda result: self.pinyin_rename_finished(dataset, preview, result), dataset, dialog.rows, log_dir,
+                       progress=self.job.progress.record)
+
+    def pinyin_rename_finished(self, dataset, preview, result):
+        rows, log, log_error = result
+        selected = None
+        if self.picker.currentData() == dataset:
+            renamed = {row.source.image.relative_to(preview.root).as_posix(): row.image.relative_to(preview.root).as_posix()
+                       for row in rows if not row.reason and row.image}
+            if self.review_images is not None:
+                self.review_images = {renamed.get(image, image) for image in self.review_images}
+            current = self.current.image if self.current else None
+            selected = renamed.get(current, current)
+            if current in renamed and self.search.text().strip().casefold() not in selected.casefold():
+                with QSignalBlocker(self.search):
+                    self.search.clear()
+        self.start_scan(selected_image=selected)
+        show_pinyin_result(self.panel, rows, log, log_error)
 
     def review_progress(self):
         images = self.review_images
@@ -556,6 +601,7 @@ class CatalogPage:
         self.rename.setEnabled(document_ready and len(indices) == 1)
         self.remove.setEnabled(document_ready and bool(self.selected_rectangles()))
         self.remove_json.setEnabled(document_ready and self.revision is not None)
+        self.pinyin_rename.setEnabled(bool(self.scan and self.scan.samples))
         reviewing = self.review_key is not None and self.current and (
             self.review_images is None or self.current.image in self.review_images
         )

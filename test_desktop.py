@@ -273,6 +273,70 @@ def test_catalog_shows_all_json_files_in_duplicate_pairing_details(tmp_path, qt_
         window.close()
 
 
+def test_catalog_pinyin_rename_previews_before_applying_current_image(tmp_path, qt_app, monkeypatch):
+    from time import monotonic, sleep
+
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from pcb_evaluation import catalog_page
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    source = tmp_path / "dataset"
+    source.mkdir()
+    image = source / "线距_2.jpg"
+    other = source / "孔环.jpg"
+    for path in (image, other):
+        Image.new("RGB", (80, 64)).save(path)
+    annotation = image.with_suffix(".json")
+    target = source / "xian_ju_2.jpg"
+    write_json(annotation, annotation_document(image.name, (80, 64), [rectangle_shape("线距", (3, 4, 18, 24))]))
+    dataset = Dataset.from_paths(source)
+    choices = iter((QDialog.DialogCode.Rejected, QDialog.DialogCode.Accepted))
+    previews = []
+    results = []
+
+    def show_dialog(dialog):
+        previews.append((dialog.rows[0].image, dialog.files.rowCount(), image.exists(), target.exists(),
+                         dialog.details.toPlainText()))
+        dialog.scope.setCurrentIndex(dialog.scope.findData(True))
+        previews.append(dialog.files.rowCount())
+        dialog.scope.setCurrentIndex(dialog.scope.findData(False))
+        return next(choices)
+
+    monkeypatch.setattr(catalog_page.PinyinRenameDialog, "exec", show_dialog)
+    monkeypatch.setattr(catalog_page, "show_pinyin_result", lambda _parent, *result: results.append(result))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = window.catalog_page
+        page.controller.add(dataset)
+        page.picker.select(dataset)
+        page.scanned(scan_labelme(dataset))
+        page.search.setText("线距")
+        for confirmed in (False, True):
+            page.pinyin_rename.click()
+            deadline = monotonic() + 15
+            while page.job.pending is not None and monotonic() < deadline:
+                qt_app.processEvents()
+                sleep(0.02)
+            assert page.job.pending is None, page.job.status.text()
+            assert target.exists() == confirmed
+            assert image.exists() != confirmed
+        for target_path, count, old_exists, new_exists, details in previews[::2]:
+            assert target_path == target and count == 1
+            assert old_exists and not new_exists
+            assert "新 imagePath：xian_ju_2.jpg" in details
+        assert previews[1::2] == [2, 2]
+        assert len(results) == 1 and results[0][1].exists()
+        assert other.exists() and page.current.image == target.name
+        assert read_json(target.with_suffix(".json"))["imagePath"] == target.name
+        assert not annotation.exists()
+    finally:
+        window.close()
+
+
 def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_path, qt_app, monkeypatch):
     from pcb_evaluation.dataset_catalog import Dataset
     from pcb_evaluation.dataset_processing import cleanup_candidates, preprocess_dataset

@@ -115,7 +115,7 @@ def is_workbench_record(data):
     return isinstance(data, dict) and ("report_type" in data or "workbench_result" in data)
 
 
-def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
+def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_references=None):
     """Pair images with LabelMe annotations using relative stems and imagePath."""
     if not directory:
         raise ValueError("请选择数据目录。")
@@ -194,7 +194,10 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
             if isinstance(declared, str) and declared:
                 target = Path(declared.replace("\\", "/"))
                 for candidate in (path.parent / target, image_root / target):
-                    resolved.update(by_path.get(str(Path(os.path.abspath(candidate))).casefold(), ()))
+                    key = str(Path(os.path.abspath(candidate))).casefold()
+                    if image_references is not None:
+                        image_references.add(key)
+                    resolved.update(by_path.get(key, ()))
             if resolved:
                 match_method = "按 imagePath 路径配对"
             else:
