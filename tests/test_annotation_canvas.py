@@ -50,6 +50,11 @@ class AnnotationCanvasTests(unittest.TestCase):
             canvas.resize(640, 480)
             canvas.set_content(str(image_path), document)
             output = QPixmap(canvas.size())
+
+            def rendered_pixel(x, y):
+                canvas.render(output)
+                return output.toImage().pixelColor(x, y)
+
             canvas.render(output)
             self.assertFalse(output.isNull())
             self.assertEqual(output.size(), canvas.size())
@@ -75,6 +80,9 @@ class AnnotationCanvasTests(unittest.TestCase):
             move_spy = QSignalSpy(canvas.rectangle_move_requested)
             QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(50, 50))
             QTest.mouseMove(canvas, QPoint(60, 60))
+            self.assertEqual(rendered_pixel(36, 60), canvas._label_color("box"))
+            self.assertEqual(rendered_pixel(26, 60), interior)
+            self.assertEqual(move_spy.count(), 0)
             QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(60, 60))
             self.assertEqual(move_spy.count(), 1)
             self.assertEqual(selection_spy.at(0), [0])
@@ -84,6 +92,8 @@ class AnnotationCanvasTests(unittest.TestCase):
             resize_spy = QSignalSpy(canvas.rectangle_move_requested)
             QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(96, 86))
             QTest.mouseMove(canvas, QPoint(116, 96))
+            self.assertEqual(rendered_pixel(55, 96), canvas._label_color("box"))
+            self.assertEqual(resize_spy.count(), 0)
             QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(116, 96))
             self.assertEqual(resize_spy.count(), 1)
             self.assertEqual(
@@ -107,6 +117,8 @@ class AnnotationCanvasTests(unittest.TestCase):
             canvas.set_add_rectangle_mode(True)
             QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(110, 70))
             QTest.mouseMove(canvas, QPoint(140, 100))
+            self.assertEqual(rendered_pixel(110, 80), canvas._label_color("新矩形"))
+            self.assertEqual(add_spy.count(), 0)
             QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(140, 100))
             self.assertEqual(add_spy.count(), 1)
             self.assertEqual(add_spy.at(0)[0], [[94.0, 54.0], [124.0, 84.0]])

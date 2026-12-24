@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
@@ -23,6 +24,13 @@ class LabelMeShape(Protocol):
 class LabelMeDocument(Protocol):
     @property
     def shapes(self) -> Sequence[LabelMeShape]: ...
+
+
+@dataclass
+class _RectanglePreview:
+    label: str
+    points: list[list[float]]
+    shape_type: str | None = "rectangle"
 
 
 class AnnotationCanvas(QWidget):
@@ -202,11 +210,7 @@ class AnnotationCanvas(QWidget):
         if self._document is not None:
             for index, shape in enumerate(self._document.shapes):
                 if index == self._drag_shape_index and self._preview_points is not None:
-                    preview = LabelMeShape(
-                        label=shape.label,
-                        points=self._preview_points,
-                        shape_type=shape.shape_type,
-                    )
+                    preview = _RectanglePreview(shape.label, self._preview_points)
                     self._draw_shape(painter, preview, left, top, scale)
                 else:
                     self._draw_shape(painter, shape, left, top, scale)
@@ -239,7 +243,7 @@ class AnnotationCanvas(QWidget):
         if self._drag_kind == "add" and self._preview_points is not None:
             self._draw_shape(
                 painter,
-                LabelMeShape("新矩形", self._preview_points, shape_type="rectangle"),
+                _RectanglePreview("新矩形", self._preview_points),
                 left,
                 top,
                 scale,
