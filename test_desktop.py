@@ -175,6 +175,57 @@ def test_catalog_category_popup_scrolls_and_filters_missing_annotations(tmp_path
         window.close()
 
 
+def test_catalog_shows_all_json_files_in_duplicate_pairing_details(tmp_path, qt_app, monkeypatch):
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import rectangle_shape
+
+    source = tmp_path / "dataset"
+    for relative in ("missing.png", "images/board.png", "separate/board.png"):
+        image = source / relative
+        image.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (80, 64)).save(image)
+    original = source / "images/board.json"
+    duplicate = source / "relabels/board.json"
+    renamed = source / "relabels/renamed.json"
+    unrelated = source / "separate/board.json"
+    write_json(original, {"shapes": [rectangle_shape("original", (3, 4, 18, 24))]})
+    write_json(duplicate, {"imagePath": "../images/board.png", "shapes": []})
+    write_json(renamed, {"imagePath": "../images/board.png", "shapes": []})
+    write_json(unrelated, {"imagePath": "board.png", "shapes": []})
+
+    dataset = Dataset.from_paths(source)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = window.catalog_page
+        page.controller.add(dataset)
+        page.picker.select(dataset)
+        page.scanned(scan_labelme(dataset, workers=2))
+        page.category.setCurrentIndex(page.category.findText("异常项图片"))
+        page.search.setText("images/board.png")
+        assert page.current.image == "images/board.png"
+        assert page.issues.rowCount() == 2
+        page.canvas._set_selection((0,))
+        assert not page.rename.isEnabled()
+
+        monkeypatch.setattr(page.issue_dialog, "exec", lambda: None)
+        page.issue_button.click()
+        assert page.issues.currentRow() == 1
+        for details in (page.details.toPlainText(), page.issue_details.toPlainText()):
+            assert "同一张图片匹配到 3 份标注 JSON" in details
+            assert f"{original}（用于预览）" in details
+            assert str(duplicate) in details and str(renamed) in details
+            assert str(unrelated) not in details
+            assert "imagePath：../images/board.png · 按 imagePath 路径配对" in details
+            assert "imagePath：未填写 · 按相对目录和文件名配对" in details
+
+        page.issues.setCurrentCell(0, 0)
+        assert "缺少标注 JSON" in page.issue_details.toPlainText()
+        assert str(source / "missing.json") in page.issue_details.toPlainText()
+    finally:
+        window.close()
+
+
 def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_path, qt_app, monkeypatch):
     from pcb_evaluation.dataset_catalog import Dataset
     from pcb_evaluation.dataset_processing import cleanup_candidates, preprocess_dataset
