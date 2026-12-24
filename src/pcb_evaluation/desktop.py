@@ -17,7 +17,7 @@ from .classification import ROUTES
 from .classification_report import calculate_classification_report
 from .classification_ui import ClassificationReportDialog, configure_classifiers, default_models, editable_models
 from .catalog_page import CatalogPage
-from .dataset_catalog import DatasetCatalog
+from .dataset_catalog import Dataset, DatasetCatalog
 from .dataset_stats_page import DatasetStatsPage
 from .evaluation import INFERENCE, MATCH_IOU, REPORT_VERSION
 from .evaluation_feedback import FeedbackQueue, classification_feedback, detection_feedback
@@ -63,6 +63,7 @@ class EvaluationWindow(QMainWindow):
         runtime = store.root.parent
         output = runtime / "dataset-outputs"
         self.catalog = CatalogController(DatasetCatalog(runtime / "datasets.json"))
+        self.project_manager = None
         self.feedback_queue = FeedbackQueue(runtime / "supplemental-data" / "evaluation-feedback.json")
         self.closing = False
         self.report = None
@@ -219,7 +220,48 @@ class EvaluationWindow(QMainWindow):
             layout.addWidget(item)
         self.navigation.button(0).setChecked(True)
         layout.addStretch()
+        layout.addWidget(button("项目管理与模型测试", self.open_project_manager, "nav"))
         return sidebar
+
+    def open_project_manager(self):
+        if self.tasks.has_work():
+            QMessageBox.information(self, "任务正在运行", "请等待工作台的后台任务完成后再打开项目管理。")
+            return
+        if self.project_manager is None:
+            from dataset_manager.main import create_window
+
+            try:
+                manager = create_window(open_in_workbench=self.import_project_dataset)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "项目管理打开失败", str(error))
+                return
+            manager.setParent(self, Qt.WindowType.Window)
+            manager.setWindowModality(Qt.WindowModality.WindowModal)
+            manager.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            manager.destroyed.connect(self.project_manager_closed)
+            self.project_manager = manager
+        self.project_manager.show()
+        self.project_manager.raise_()
+        self.project_manager.activateWindow()
+
+    def project_manager_closed(self, *_args):
+        self.project_manager = None
+        if self.isVisible() and not self.closing:
+            self.raise_()
+            self.activateWindow()
+
+    def import_project_dataset(self, source):
+        if source.data_format.casefold() != "labelme":
+            raise ValueError("PCB 工作台的数据集登记需要 LabelMe 格式。")
+        root = Path(source.root_path).expanduser().resolve()
+        images = root / source.image_directory
+        annotations = root / source.annotation_directory
+        dataset = Dataset.from_paths(root, source.name, images, annotations)
+        dataset.directories()
+        existing = self.catalog.catalog.entries.get(dataset.key)
+        if existing is None:
+            self.catalog.add(dataset)
+        self.browse_dataset(existing or dataset)
 
     def group(self):
         page = QWidget()
@@ -1144,6 +1186,10 @@ class EvaluationWindow(QMainWindow):
 
     def closeEvent(self, event):
         if not self.closing:
+            if self.project_manager is not None and self.project_manager.isVisible():
+                if not self.project_manager.close():
+                    event.ignore()
+                    return
             names = self.tasks.active_names()
             if names:
                 jobs = "\n".join(names)

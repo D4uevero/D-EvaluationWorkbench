@@ -156,8 +156,13 @@ def scan_source(directory, storage, cancel=None, *, progress=None):
 
 class SupplementalBatch:
     def __init__(self, storage, source):
-        self.source = source
-        self.root = storage / (path_key(source) if source is not None else "standalone")
+        storage = Path(storage).expanduser().resolve()
+        self.source = Path(source).expanduser().resolve() if source is not None else None
+        self.root = storage / (path_key(self.source) if self.source is not None else "standalone")
+        if source is not None and not self.root.exists():
+            legacy_root = storage / path_key(source)
+            if legacy_root.is_dir():
+                self.root = legacy_root
         self.crop_root = self.root / "tiles"
         self.direct_root = self.crop_root / "direct"
         self.database = self.root / "batch.sqlite3"
@@ -516,9 +521,9 @@ class SupplementalBatch:
                 mappings = []
                 for board, (original, directory) in self.board_locations().items():
                     folder = legacy_file_path(directory)
-                    if folder.parent != root or not folder.is_dir():
+                    if not folder.is_dir() or legacy_file_path(folder.parent.resolve()) != root:
                         continue
-                    if is_link(folder.lstat()) or folder.resolve(strict=True).parent != root:
+                    if is_link(folder.lstat()) or legacy_file_path(folder.resolve(strict=True).parent) != root:
                         raise ValueError(f"裁片目录指向其他位置：{directory}")
                     names = {tile.image.name for tile in self.board_tiles(board, directory)}
                     allowed = names | {Path(name).with_suffix(".json").name for name in names}

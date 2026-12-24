@@ -20,6 +20,26 @@ from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
 
 
 class SupplementalDataTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows short-name aliases")
+    def test_short_source_path_reuses_batch_and_crops_original(self):
+        import ctypes
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "long input directory"
+            source.mkdir()
+            image = source / "board.png"
+            Image.new("RGB", (30, 20)).save(image)
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(str(source), buffer, len(buffer))
+            if not length or Path(buffer.value) == source:
+                self.skipTest("No alternate short path available")
+            alias = Path(buffer.value)
+            batch = SupplementalBatch(root / "work", alias)
+            batch.add((Path(image.name),))
+            self.assertEqual(batch.crop_pending(), (1, ()))
+            self.assertEqual(SupplementalBatch(root / "work", source).root, batch.root)
+
     def test_flat_storage_reserves_original_and_crop_names_for_duplicate_basenames(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

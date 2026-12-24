@@ -24,6 +24,66 @@ def qt_app(tmp_path, monkeypatch):
     return QApplication.instance() or QApplication([])
 
 
+def test_project_manager_handoff_registers_dataset_once(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+    from dataset_manager.domain.models.project import Dataset, Project, TaskType
+    from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("DATASET_MANAGER_HOME", str(runtime))
+    source = tmp_path / "images"
+    source.mkdir()
+    image = source / "board.png"
+    Image.new("RGB", (8, 8)).save(image)
+    project = Project.create("Project")
+    dataset = Dataset.create("Board", str(source), str(source), str(source), TaskType.OBJECT_DETECTION)
+    project.datasets.append(dataset)
+    JsonProjectRepository(runtime / "Projects").save(project)
+
+    window = EvaluationWindow(Runs(runtime / "runs"))
+    try:
+        window.show()
+        launch = next(item for item in window.findChildren(QPushButton)
+                      if item.text() == "项目管理与模型测试")
+        launch.click()
+        manager = window.project_manager
+        assert manager.isVisible()
+        assert manager._home.selected_dataset_context() == (project.id, dataset.id)
+        handoff = next(item for item in manager.findChildren(QPushButton)
+                       if item.text() == "所选数据集进入 PCB 工作台")
+        handoff.click()
+        assert not manager.isVisible()
+        browser = window.catalog_page
+        for _ in range(100):
+            if browser.job.pending is None:
+                break
+            QTest.qWait(20)
+        assert browser.job.pending is None
+        assert len(window.catalog.catalog.entries) == 1
+        registered = browser.picker.currentData()
+        assert registered.root == str(source.resolve()) and registered.name == dataset.name
+        assert browser.counter.text() == "1 / 1"
+        window.import_project_dataset(dataset)
+        for _ in range(100):
+            if browser.job.pending is None:
+                break
+            QTest.qWait(20)
+        assert browser.job.pending is None
+        assert len(window.catalog.catalog.entries) == 1
+        assert browser.picker.currentData() == registered
+        assert image.is_file()
+    finally:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        window.close()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qt_app.processEvents()
+        assert qt_app.activeModalWidget() is None
+
+
 def test_startup_skips_bad_manifests_and_loads_both_review_pages(tmp_path, qt_app):
     from pcb_evaluation.desktop import EvaluationWindow
 
