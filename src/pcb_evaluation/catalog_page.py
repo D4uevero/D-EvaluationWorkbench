@@ -8,7 +8,7 @@ from PySide6.QtCore import QSignalBlocker, QStringListModel, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QInputDialog, QLineEdit, QListView, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
+    QHeaderView, QInputDialog, QLineEdit, QListView, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
 )
 
 from .annotation_canvas import AnnotationCanvas, AnnotationViewport
@@ -169,7 +169,6 @@ class CatalogPage:
         info_layout.addWidget(label("文件与标注信息", "fieldLabel"))
         info_layout.addWidget(label("画布内 Ctrl + 单击多选，Ctrl + A 全选", "muted", wrap=True))
         self.details = QPlainTextEdit(readOnly=True, placeholderText="选择图片后显示文件与标注信息")
-        self.details.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.details.setObjectName("catalogFileInfo")
         self.details.setAccessibleName("文件与标注信息")
         info_layout.addWidget(self.details, 1)
@@ -233,10 +232,16 @@ class CatalogPage:
 
         self.issue_dialog = QDialog(self.panel)
         self.issue_dialog.setWindowTitle("配对异常")
-        self.issue_dialog.resize(760, 440)
+        self.issue_dialog.resize(860, 560)
         issue_layout = QVBoxLayout(self.issue_dialog)
-        self.issues = table(("问题", "相对路径", "详情"))
+        self.issues = table(("问题", "相关文件（相对路径）"))
+        self.issues.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         issue_layout.addWidget(self.issues, 1)
+        issue_layout.addWidget(label("异常详情", "fieldLabel"))
+        self.issue_details = QPlainTextEdit(readOnly=True, placeholderText="选择上方异常查看详细信息")
+        self.issue_details.setAccessibleName("异常详情")
+        issue_layout.addWidget(self.issue_details, 1)
+        self.issues.currentCellChanged.connect(lambda row, *_: self.show_issue_details(row))
         close_issues = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close_issues.rejected.connect(self.issue_dialog.reject)
         issue_layout.addWidget(close_issues)
@@ -338,8 +343,7 @@ class CatalogPage:
             status = (f"{len(result.samples):,} 张图片 · {result.annotations:,} 个 JSON"
                       f" · {len(result.issues):,} 条配对异常")
         self.refresh_categories(selected_image)
-        fill_table(self.issues, [(ISSUE_NAMES.get(row["type"], row["type"]), row["file"], row["detail"])
-                                 for row in result.issues])
+        fill_table(self.issues, [(ISSUE_NAMES.get(row["type"], row["type"]), row["file"]) for row in result.issues])
         self.issue_button.setText(f"配对异常 ({len(result.issues):,})…")
         self.job.progress.hide()
         self.job.status.setText(status)
@@ -422,7 +426,26 @@ class CatalogPage:
         self.filter()
 
     def show_issues(self):
+        if self.scan is None:
+            return
+        current_issues = self.current.pairing_issues if self.current else ()
+        row = next((index for index, issue in enumerate(self.scan.issues) if issue in current_issues), 0)
+        if self.scan.issues:
+            self.issues.setCurrentCell(row, 0)
+            self.issues.scrollToItem(self.issues.item(row, 0))
+        self.show_issue_details(row)
         self.issue_dialog.exec()
+
+    def show_issue_details(self, row):
+        if self.scan is None or not 0 <= row < len(self.scan.issues):
+            self.issue_details.clear()
+            return
+        issue = self.scan.issues[row]
+        name = ISSUE_NAMES.get(issue["type"], issue["type"])
+        lines = [name, f"相关路径：{self.scan.root / issue['file']}"]
+        if issue["detail"]:
+            lines.extend(("", issue["detail"]))
+        self.issue_details.setPlainText("\n".join(lines))
 
     def move(self, offset):
         if self.visible:
@@ -498,8 +521,10 @@ class CatalogPage:
         ]
         for issue in sample.pairing_issues:
             name = ISSUE_NAMES.get(issue["type"], issue["type"])
-            path = f" · {root / issue['file']}" if issue["file"] != sample.image else ""
-            lines.append(f"  {name}{path}")
+            lines.append(f"  {name}")
+            if issue["file"] != sample.image:
+                lines.append(f"    相关路径：{root / issue['file']}")
+            lines.extend(f"    {line}" for line in issue["detail"].splitlines())
         if preview_error:
             lines.append(f"  {preview_error}")
         if sample.pending_review:

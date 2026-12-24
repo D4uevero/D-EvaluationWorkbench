@@ -154,6 +154,7 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
         by_stem[path.relative_to(image_root).with_suffix("").as_posix().casefold()].append(path)
         by_path[str(path).casefold()].append(path)
     associated = set()
+    annotation_matches = defaultdict(list)
     count = 0
 
     def read(path):
@@ -185,13 +186,19 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
                       error or "shapes 必须是数组", affected_images=candidates)
                 continue
             declared = raw.get("imagePath")
+            declared_text = declared if isinstance(declared, str) and declared else (
+                "未填写" if declared is None or declared == "" else "不是字符串"
+            )
             # Explicit paths take precedence when they resolve inside the image index.
             resolved = set()
             if isinstance(declared, str) and declared:
                 target = Path(declared.replace("\\", "/"))
                 for candidate in (path.parent / target, image_root / target):
                     resolved.update(by_path.get(str(Path(os.path.abspath(candidate))).casefold(), ()))
-            if not resolved:
+            if resolved:
+                match_method = "按 imagePath 路径配对"
+            else:
+                match_method = "按相对目录和文件名配对"
                 paired_name = paired_image(raw, [candidate.name for candidate in candidates])
                 resolved = {candidate for candidate in candidates if candidate.name == paired_name}
             if len(resolved) != 1:
@@ -199,15 +206,21 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
                 associated.update(affected)
                 for candidate in affected:
                     samples[candidate].ambiguous = True
+                details = [f"imagePath：{declared_text}"]
+                if affected:
+                    details.append("候选图片：")
+                    details.extend(str(candidate) for candidate in sorted(affected))
+                else:
+                    details.append("扫描范围内未找到可配对的图片。")
                 issue("image_path_mismatch" if affected else "missing_image", relative,
-                      "、".join(candidate.name for candidate in sorted(affected)), affected_images=affected)
+                      "\n".join(details), affected_images=affected)
                 continue
             image, = resolved
             associated.add(image)
+            annotation_matches[image].append((path, declared_text, match_method))
             sample = samples[image]
             if sample.annotation:
                 sample.ambiguous = True
-                issue("duplicate_annotation", relative, image.name, affected_images=(image,))
                 continue
             sample.annotation = relative
             sample.shapes = raw["shapes"]
@@ -217,6 +230,15 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1):
 
     for image in measured(images, progress, offset=len(annotations), total=total):
         check_cancelled(cancel)
+        sample = samples[image]
         if image not in associated:
-            issue("missing_annotation", samples[image].image, affected_images=(image,))
+            expected = (annotation_root / image.relative_to(image_root)).with_suffix(".json")
+            issue("missing_annotation", sample.image, f"默认标注路径：{expected}", affected_images=(image,))
+        matches = annotation_matches.get(image, ())
+        if len(matches) > 1:
+            details = [f"同一张图片匹配到 {len(matches)} 份标注 JSON。"]
+            for index, (path, declared_text, match_method) in enumerate(matches, 1):
+                preview = "（用于预览）" if index == 1 else ""
+                details.extend((f"{index}. {path}{preview}", f"    imagePath：{declared_text} · {match_method}"))
+            issue("duplicate_annotation", sample.image, "\n".join(details), affected_images=(image,))
     return DatasetScan(root, list(samples.values()), count, issues)
