@@ -25,8 +25,8 @@ class UltralyticsRunner:
                 "当前 Python 环境无法导入 ultralytics。"
                 f"\n当前解释器：{sys.executable}"
                 f"\n原始错误：{type(error).__name__}: {error}"
-                "\n请关闭当前软件后，从项目根目录双击 run.bat 启动；"
-                "不要使用其他环境中的 dataset-manager 命令。"
+                "\n请在项目根目录运行 setup_environment.bat，"
+                r"再执行 .\.venv\Scripts\python.exe -m dataset_manager。"
             ) from error
         self._validate_backend(config.model_path)
         self._normalize_device(config.device)

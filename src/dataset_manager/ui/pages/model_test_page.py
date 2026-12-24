@@ -45,7 +45,8 @@ class ModelTestPage(QWidget):
             "color: #2e7d32;" if backend_available else "color: #c62828; font-weight: 600;"
         )
         backend_status.setToolTip(
-            "若后端不可用，请关闭软件并从项目根目录双击 run.bat 启动。"
+            "若后端不可用，请在项目根目录运行 setup_environment.bat，"
+            r"再执行 .\.venv\Scripts\python.exe -m dataset_manager。"
         )
         root.addWidget(backend_status)
 

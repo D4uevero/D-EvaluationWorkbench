@@ -26,7 +26,7 @@ from dataset_manager.infrastructure.preprocessing.dependencies import (
 )
 
 
-def create_window(paths: AppPaths | None = None, *, open_in_workbench=None):
+def create_window(paths: AppPaths | None = None):
     from dataset_manager.ui.controllers.preprocessing_controller import PreprocessingController
     from dataset_manager.ui.main_window import MainWindow
 
@@ -57,7 +57,6 @@ def create_window(paths: AppPaths | None = None, *, open_in_workbench=None):
     return MainWindow(
         service, dataset_service, scan_service, image_service, annotation_service,
         PreprocessingController(preprocessing_service), model_test_service,
-        open_in_workbench=open_in_workbench,
     )
 
 

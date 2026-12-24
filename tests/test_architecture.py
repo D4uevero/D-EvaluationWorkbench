@@ -25,6 +25,7 @@ def imported_names(path):
     ("dataset_manager/application", ("dataset_manager.infrastructure", "dataset_manager.ui"), None),
     ("dataset_manager", ("pcb_evaluation",), None),
     ("pcb_evaluation", ("dataset_manager",), SOURCE / "pcb_evaluation" / "project_manager.py"),
+    ("labelme_ui", ("pcb_evaluation", "dataset_manager"), None),
 ])
 def test_dependency_boundaries(directory, forbidden, adapter):
     violations = []

@@ -8,8 +8,10 @@ from PySide6.QtCore import QSignalBlocker, QStringListModel, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QInputDialog, QLineEdit, QListView, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
+    QHeaderView, QInputDialog, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit, QSplitter, QVBoxLayout, QWidget,
 )
+
+from labelme_ui.file_info import FileInfoView
 
 from .annotation_canvas import AnnotationCanvas, AnnotationViewport
 from .annotation_models import LabelMeDocument
@@ -64,7 +66,7 @@ class CategoryPicker(QComboBox):
 
 
 class CatalogPage:
-    def __init__(self, layout, controller, tasks, handoff):
+    def __init__(self, layout, controller, tasks, handoff, *, import_project=None):
         self.panel = layout.parentWidget()
         self.controller = controller
         self.handoff = handoff
@@ -89,6 +91,8 @@ class CatalogPage:
         self.picker = DatasetPicker(controller)
         self.picker.add_to_source_row(controls)
         controls.addWidget(button("导入数据", self.import_dataset, "primary"))
+        if import_project is not None:
+            controls.addWidget(button("从项目导入…", import_project))
         controls.addWidget(button("更多选项设置", self.register))
         controls.addWidget(button("重新扫描", self.start_scan))
         self.remove_dataset_button = button("移除数据集", self.remove_dataset)
@@ -120,6 +124,7 @@ class CatalogPage:
         self.draw.setCheckable(True)
         self.draw.setToolTip("按 R 切换画框模式，在图片上拖动绘制矩形")
         self.rename = button("修改标签 (W)", lambda: self.rename_shape())
+        self.rename.setToolTip("修改当前选中的一个或多个标注的标签名")
         self.remove = button("删除矩形 (Q)", self.remove_shape)
         self.remove.setToolTip("从当前标注中删除选中的矩形框")
         self.remove_json = button("删除 JSON (E)", self.recycle_annotation, "catalogDeleteJson")
@@ -171,8 +176,9 @@ class CatalogPage:
         info_layout = QVBoxLayout(info)
         info_layout.setContentsMargins(0, 4, 0, 0)
         info_layout.addWidget(label("文件与标注信息", "fieldLabel"))
-        info_layout.addWidget(label("画布内 Ctrl + 单击多选，Ctrl + A 全选", "muted", wrap=True))
-        self.details = QPlainTextEdit(readOnly=True, placeholderText="选择图片后显示文件与标注信息")
+        info_layout.addWidget(label("Ctrl + 单击多选 · 右键批量编辑\n左键拖空白处或中键拖动平移", "muted", wrap=True))
+        self.details = FileInfoView()
+        self.details.setPlaceholderText("选择图片后显示文件与标注信息")
         self.details.setObjectName("catalogFileInfo")
         self.details.setAccessibleName("文件与标注信息")
         info_layout.addWidget(self.details, 1)
@@ -216,6 +222,7 @@ class CatalogPage:
         self.canvas.rectangle_add_requested.connect(self.add_rectangle)
         self.canvas.selection_changed.connect(self.update_buttons)
         self.canvas.shape_label_clicked.connect(lambda index, _name: self.rename_shape(index))
+        self.canvas.rectangle_context_menu_requested.connect(self.show_shape_actions)
         boxes.toggled.connect(self.canvas.set_shape_boxes_visible)
         captions.toggled.connect(self.canvas.set_labels_visible)
         self.viewport = AnnotationViewport(self.canvas)
@@ -227,7 +234,7 @@ class CatalogPage:
         split.setSizes([200, 720])
         content.addWidget(split, 1)
         actions = tuple((key, self.body, control.click) for key, control in (
-            ("R", self.draw), ("W", self.rename), ("Q", self.remove), ("E", self.remove_json)
+            ("R", self.draw), ("W", self.rename), ("Q", self.remove), ("Delete", self.remove), ("E", self.remove_json)
         ))
         self.shortcuts = image_shortcuts(
             self.body, self.move, text_input=self.search, actions=actions, suspend_in_text_fields=True,
@@ -336,7 +343,7 @@ class CatalogPage:
         self.scanned(result, resume_review=self.review_key is not None and selected_image is None,
                      selected_image=selected_image)
 
-    def scanned(self, result, *, resume_review=False, after_image=None, selected_image=None):
+    def scanned(self, result, *, resume_review=False, after_image=None, selected_image=None, preserve_view=False):
         self.scan = result
         dataset = self.picker.currentData()
         self.scan_key = dataset.key if dataset else None
@@ -347,7 +354,7 @@ class CatalogPage:
         else:
             status = (f"{len(result.samples):,} 张图片 · {result.annotations:,} 个 JSON"
                       f" · {len(result.issues):,} 条配对异常")
-        self.refresh_categories(selected_image)
+        self.refresh_categories(selected_image, preserve_view=preserve_view)
         fill_table(self.issues, [(ISSUE_NAMES.get(row["type"], row["type"]), row["file"]) for row in result.issues])
         self.issue_button.setText(f"配对异常 ({len(result.issues):,})…")
         self.job.progress.hide()
@@ -422,7 +429,7 @@ class CatalogPage:
         after = next((index for index, sample in enumerate(self.scan.samples) if sample.image == after_image), -1)
         return next((sample.image for sample in self.scan.samples[after + 1:] if sample.image in remaining), pending[0])
 
-    def refresh_categories(self, selected_image=None):
+    def refresh_categories(self, selected_image=None, *, preserve_view=False):
         index = self.category.currentData()
         categories = {shape["label"] for sample in self.scan.samples for shape in sample.shapes or []
                       if isinstance(shape, dict) and isinstance(shape.get("label"), str) and shape["label"].strip()}
@@ -434,9 +441,9 @@ class CatalogPage:
             for name in sorted(categories, key=str.casefold):
                 self.category.addItem(name, name)
             self.category.setCurrentIndex(max(0, self.category.findData(index)))
-        self.filter(selected_image=selected_image)
+        self.filter(selected_image=selected_image, preserve_view=preserve_view)
 
-    def filter(self, *_signal, selected_image=None):
+    def filter(self, *_signal, selected_image=None, preserve_view=False):
         current = selected_image if selected_image is not None else (self.current.image if self.current else "")
         mode = self.category.currentData()
         query = self.search.text().strip().casefold()
@@ -449,7 +456,7 @@ class CatalogPage:
             return {1: sample.shapes is not None and not sample.ambiguous,
                     2: sample.pending_review,
                     3: sample.annotation is None and not sample.ambiguous,
-                    4: sample.annotation is None or sample.ambiguous,
+                    4: bool(sample.pairing_issues) or sample.shapes == [],
                     }.get(mode, True)
 
         self.visible = [sample for sample in self.scan.samples if matches(sample)] if self.scan else []
@@ -459,7 +466,7 @@ class CatalogPage:
             self.model.set_samples(self.visible)
             index = self.model.index(row)
             self.files.setCurrentIndex(index)
-        self.preview_image(index)
+        self.preview_image(index, preserve_view=preserve_view)
 
     def clear_filters(self):
         with QSignalBlocker(self.category), QSignalBlocker(self.search):
@@ -500,7 +507,8 @@ class CatalogPage:
     def fit(self):
         self.viewport.fit()
 
-    def preview_image(self, index, *_signal):
+    def preview_image(self, index, *_signal, preserve_view=False):
+        previous_image, previous_revision = self.image_path, self.image_revision
         self.current = self.visible[index.row()] if index.isValid() and index.row() < len(self.visible) else None
         self.set_drawing(False)
         self.document = self.annotation = self.revision = self.image_size = None
@@ -535,8 +543,12 @@ class CatalogPage:
                     else:
                         self.annotation = image.with_suffix(".json")
                 overlay = LabelMeDocument.from_shapes(self.document["shapes"]) if self.document else None
-                self.canvas.set_content(str(image), overlay)
-                self.fit()
+                if (preserve_view and self.canvas.has_image and image == previous_image
+                        and self.image_revision == previous_revision):
+                    self.canvas.set_document(overlay)
+                else:
+                    self.canvas.set_content(str(image), overlay)
+                    self.fit()
             except (OSError, ValueError, RecursionError, Image.DecompressionBombError) as error:
                 self.annotation = self.document = None
                 self.canvas.clear()
@@ -598,8 +610,8 @@ class CatalogPage:
         self.draw.setEnabled(enabled)
         indices = self.canvas.selected_shape_indices
         document_ready = enabled and self.document is not None
-        self.rename.setEnabled(document_ready and len(indices) == 1)
-        self.remove.setEnabled(document_ready and bool(self.selected_rectangles()))
+        self.rename.setEnabled(document_ready and bool(indices))
+        self.remove.setEnabled(document_ready and bool(self.canvas.selected_rectangle_indices))
         self.remove_json.setEnabled(document_ready and self.revision is not None)
         self.pinyin_rename.setEnabled(bool(self.scan and self.scan.samples))
         reviewing = self.review_key is not None and self.current and (
@@ -614,7 +626,7 @@ class CatalogPage:
         self.preprocess.setEnabled(self.scan is not None)
         self.statistics.setEnabled(self.scan is not None and (self.review_key is None or self.review_complete))
 
-    def save(self, document, *, advance_review=False):
+    def save(self, document, *, advance_review=False, clear_selection=False):
         if self.annotation is None or self.current.ambiguous:
             return
         try:
@@ -626,6 +638,11 @@ class CatalogPage:
         self.current.annotation = self.annotation.relative_to(self.scan.root).as_posix()
         self.current.shapes = document["shapes"]
         self.current.pending_review = bool(document.get("pcb_preannotation_pending"))
+        category = self.category.currentData()
+        if isinstance(category, str) and not any(isinstance(shape, dict) and shape.get("label") == category
+                                                 for shape in self.current.shapes):
+            with QSignalBlocker(self.category):
+                self.category.setCurrentIndex(0)
         self.scan.issues[:] = [row for row in self.scan.issues if not (
             row["type"] == "missing_annotation" and row["file"] == self.current.image
         )]
@@ -633,9 +650,11 @@ class CatalogPage:
                                           if row["type"] != "missing_annotation"]
         if self.revision is None:
             self.scan.annotations += 1
+        if clear_selection:
+            self.canvas.clear_selection()
         if advance_review:
             self.clear_filters()
-        self.scanned(self.scan, resume_review=advance_review, after_image=self.current.image)
+        self.scanned(self.scan, resume_review=advance_review, after_image=self.current.image, preserve_view=True)
 
     def verify_current_files(self):
         if self.revision is not None:
@@ -646,19 +665,35 @@ class CatalogPage:
             raise ValueError("原图已发生变化，请重新扫描。")
 
     def rename_shape(self, index=None):
-        if index is None:
-            indices = self.canvas.selected_shape_indices
-            if len(indices) != 1:
-                return
-            index = indices[0]
-        if self.document is None or self.current.ambiguous:
+        indices = self.canvas.selected_shape_indices if index is None else (index,)
+        if self.document is None or self.current.ambiguous or not indices:
+            return
+        labels = {str(self.document["shapes"][row].get("label", "")) for row in indices}
+        default = next(iter(labels)) if len(labels) == 1 else ""
+        title = "修改标签" if len(indices) == 1 else "批量修改标签"
+        prompt = "标签名称" if len(indices) == 1 else f"将选中的 {len(indices)} 个标注改为同一个标签："
+        name, ok = QInputDialog.getText(self.panel, title, prompt, text=default)
+        name = name.strip()
+        if not ok or not name or labels == {name}:
             return
         document = deepcopy(self.document)
-        shape = document["shapes"][index]
-        name, ok = QInputDialog.getText(self.panel, "修改标签", "标签名称", text=str(shape["label"]))
-        if ok and name.strip():
-            shape["label"] = name.strip()
-            self.save(document)
+        for row in indices:
+            document["shapes"][row]["label"] = name
+        self.save(document)
+
+    def show_shape_actions(self, indices, position):
+        if not self.rename.isEnabled():
+            return
+        menu = QMenu()
+        rename_text = "修改标签 (W)" if len(indices) == 1 else f"批量修改标签（{len(indices)} 个）"
+        rename_action = menu.addAction(rename_text)
+        rectangles = self.canvas.selected_rectangle_indices
+        delete_action = menu.addAction(f"删除矩形（{len(rectangles)} 个）") if rectangles else None
+        chosen = menu.exec(position)
+        if chosen is rename_action:
+            self.rename_shape()
+        elif chosen is not None and chosen is delete_action:
+            self.remove_shape()
 
     def set_drawing(self, enabled):
         self.draw.setChecked(enabled)
@@ -683,14 +718,10 @@ class CatalogPage:
             document["shapes"][index]["points"] = points
             self.save(document)
 
-    def selected_rectangles(self):
-        return [index for index in self.canvas.selected_shape_indices
-                if self.document["shapes"][index].get("shape_type") == "rectangle"]
-
     def remove_shape(self):
         if not self.remove.isEnabled():
             return
-        indices = self.selected_rectangles()
+        indices = self.canvas.selected_rectangle_indices
         if QMessageBox.question(
             self.panel, "删除矩形", f"从当前标注中删除选中的 {len(indices)} 个矩形框？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
@@ -699,7 +730,7 @@ class CatalogPage:
         document = deepcopy(self.document)
         for index in reversed(indices):
             del document["shapes"][index]
-        self.save(document)
+        self.save(document, clear_selection=True)
 
     def recycle_annotation(self):
         if not self.remove_json.isEnabled() or QMessageBox.question(
@@ -719,7 +750,7 @@ class CatalogPage:
         issue = {"type": "missing_annotation", "file": self.current.image, "detail": ""}
         self.scan.issues.append(issue)
         self.current.pairing_issues.append(issue)
-        self.scanned(self.scan)
+        self.scanned(self.scan, preserve_view=True)
 
     def confirm(self):
         if self.document and self.document.get("pcb_preannotation_pending"):

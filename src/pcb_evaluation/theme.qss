@@ -124,7 +124,7 @@ QListWidget#exportStepOrder::item:hover, QListWidget#exportStepOrder::item:selec
 }
 QSplitter::handle { background: #edf2f4; }
 QSplitter::handle:hover { background: #9ac6c5; }
-QListView#catalogFiles, QPlainTextEdit#catalogFileInfo, QFrame#catalogPreview {
+QListView#catalogFiles, QTextEdit#catalogFileInfo, QFrame#catalogPreview {
     background: #ffffff; border: 1px solid #dce4e9; border-radius: 7px;
 }
 QListView#catalogFiles {
@@ -133,7 +133,7 @@ QListView#catalogFiles {
 QListView#catalogFiles::item { padding: 5px 8px; }
 QLabel#catalogValidLabel { color: #18794e; font-size: 12px; }
 QPushButton#catalogDeleteJson:enabled { color: #8a3550; }
-QPlainTextEdit#catalogFileInfo { color: #425466; padding: 6px; }
+QTextEdit#catalogFileInfo { color: #425466; padding: 6px; }
 QScrollArea#catalogViewport, QWidget#catalogViewportBackground {
     background: #11151a; border: 0;
 }
