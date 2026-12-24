@@ -31,12 +31,16 @@ def detection_feedback(report, indices):
         if truth is not None and "decisions" in image:
             truth = [*truth, *(box for box, decision in zip(image["predictions"], image["decisions"])
                                if decision == "tp")]
-        if image.get("annotation_missing"):
+        if image.get("annotation_missing") and "confirmed_ok" not in report.get("summary", {}):
             truth = None
+        if report.get("tile_comparison") and truth is not None:
+            truth = [{**box, "label": box.get("full_label", box["label"])} for box in truth]
         box = (image["predictions"] if issue["type"] == "fp" else image["truth"])[issue["box_index"]]
         result.append({"root": report["source"], "image": image["image"], "version": image.get("version"),
                        "report": report.get("id", report["run_id"]), "kind": issue["type"], "box": issue["box_index"],
                        "label": box["label"], "truth": truth, "annotations": report.get("annotations")})
+        if "annotation" in image:
+            result[-1]["annotation"] = image["annotation"]
     return result
 
 
@@ -111,7 +115,9 @@ def prepare_feedback_batch(records, destination, cancel=None, *, progress=None):
                     ])
                     annotation_root = current_truth.get("annotations")
                     if annotation_root:
-                        annotation = Path(annotation_root).resolve() / Path(relative).with_suffix(".json")
+                        annotation = Path(annotation_root).resolve() / (
+                            current_truth.get("annotation") or Path(relative).with_suffix(".json")
+                        )
                         if annotation.is_file():
                             try:
                                 label_root = Path(annotation_root).resolve()

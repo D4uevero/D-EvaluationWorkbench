@@ -2,14 +2,17 @@
 
 from collections import Counter
 from concurrent.futures import CancelledError
+from dataclasses import asdict
 from pathlib import Path
 import re
 from threading import Event, Lock
 from uuid import uuid4
 
 from .classification import validate_models
+from .dataset_catalog import Dataset
 from .evaluation import (
-    INFERENCE, REPORT_VERSION, classify_saved_detections, evaluate, inference_settings, run_inference, timestamp,
+    INFERENCE, REPORT_VERSION, classify_saved_detections, evaluate, inference_settings, inspect_human_annotations,
+    run_inference, tile_inputs, timestamp,
 )
 from .file_io import read_json, write_json
 from .manual_review import MANUAL_MODE, MANUAL_REPORT_VERSION, ReviewStore
@@ -65,6 +68,8 @@ class Runs:
             summary["classification_models"] = {route: spec.copy() for route, spec in models.items()}
         if "source_run_id" in run:
             summary["source_run_id"] = run["source_run_id"]
+        if "tile_dataset" in run:
+            summary["tile_comparison"] = True
         if "error" in run:
             summary["error"] = run["error"]
         if run["status"] == "running":
@@ -124,11 +129,9 @@ class Runs:
 
     def start(self, data):
         source = local_path(data.get("source"), "原图目录")
-        weights = local_path(data.get("weights"), "模型权重")
         if not source.is_dir():
             raise ValueError(f"找不到图片目录：{source}")
-        if not weights.is_file() or weights.suffix.lower() != ".pt":
-            raise ValueError("请选择存在的 .pt 权重文件。")
+        weights = self.detection_weights(data.get("weights"))
         settings = inference_settings(data.get("inference", {}))
         models = (validate_models(data["classification_models"], settings["conf"])
                   if data.get("classification_models") is not None else None)
@@ -137,6 +140,33 @@ class Runs:
             values["classification_models"] = models
         return self.launch(values)
 
+    @staticmethod
+    def detection_weights(value):
+        weights = local_path(value, "模型权重")
+        if not weights.is_file() or weights.suffix.lower() != ".pt":
+            raise ValueError("请选择存在的 .pt 权重文件。")
+        return weights
+
+    @staticmethod
+    def tile_source(dataset):
+        if dataset.kind != "labelme":
+            raise ValueError("请选择 LabelMe 人工标注数据集。")
+        _root, images, annotations = dataset.directories()
+        return {"source": str(images), "annotations": str(annotations), "tile_dataset": asdict(dataset)}
+
+    def start_tile_comparison(self, dataset, weights, settings):
+        return self.launch({
+            **self.tile_source(dataset),
+            "weights": str(self.detection_weights(weights)), "inference": inference_settings(settings),
+        })
+
+    def preview_tile_comparison(self, dataset, *, cancel=None, progress=None):
+        run = self.tile_source(dataset)
+        images, pairs = tile_inputs(run, cancel)
+        source = Path(run["source"])
+        records = [{"image": image.relative_to(source).as_posix(), **pairs[image]} for image in images]
+        return inspect_human_annotations(records, Path(run["annotations"]), mapped=True, cancel=cancel, progress=progress)
+
     def start_classification(self, run_id, settings):
         parent = self.manifest(run_id)
         if parent["status"] != "completed":
@@ -144,12 +174,15 @@ class Runs:
         if not any(record["state"] == "ok" and record.get("boxes") for record in parent["images"]):
             raise ValueError("这条检测记录没有可用于分类的检测框。")
         inference = parent.get("inference", INFERENCE).copy()
-        return self.launch({
+        values = {
             "source": parent["source"], "weights": parent["weights"],
             "weights_sha256": parent.get("weights_sha256", ""),
             "inference": inference, "classification_models": validate_models(settings, inference["conf"]),
             "source_run_id": run_id, "detection_run_id": parent.get("detection_run_id", run_id),
-        })
+        }
+        if "tile_dataset" in parent:
+            values.update({key: parent[key] for key in ("tile_dataset", "annotations", "label_level")})
+        return self.launch(values)
 
     def launch(self, values):
         with self.lock:
@@ -192,6 +225,11 @@ class Runs:
                 run.update(status="completed", finished_at=timestamp())
             else:
                 run_inference(directory, run, self.grid_script, progress, cancel=self.cancel)
+                if "tile_dataset" in run:
+                    self.write_comparison_report(
+                        directory, run, Path(run["annotations"]), cancel=self.cancel,
+                        progress=lambda done, total: progress(done, total, "正在比对人工标注"),
+                    )
         except CancelledError:
             run.update(status="interrupted", error="推理或补分类已取消，请重新运行。", finished_at=timestamp())
         except Exception as exc:
@@ -203,16 +241,55 @@ class Runs:
                 finally:
                     self.active = None
 
-    def calculate(self, run_id, data, *, progress=None):
+    def comparison_inputs(self, run_id, data, *, cancel=None):
         run = self.manifest(run_id)
         if run["status"] != "completed":
             raise ValueError("请选择已完成的推理记录。")
         annotations = local_path(data.get("annotations"), "人工标注目录")
+        if not annotations.is_dir():
+            raise ValueError(f"找不到人工标注目录：{annotations}")
+        tiles = "tile_dataset" in run
+        if tiles and annotations != Path(run["annotations"]):
+            raise ValueError("裁片推理记录须使用本次运行绑定的人工标注目录。")
         if annotations == self.directory(run_id) / "predictions":
             raise ValueError("请选择人工独立标注的目录。")
+        verified = tiles
+        dataset = data.get("dataset")
+        if dataset is None and tiles:
+            dataset = Dataset(**run["tile_dataset"])
+        if dataset is not None:
+            _root, images, dataset_annotations = dataset.directories()
+            if images != Path(run["source"]).resolve() or annotations != dataset_annotations:
+                raise ValueError("所选数据集的图片目录或标注目录与本次比对不一致，请核对推理来源。")
+            verified = True
+            _, pairs = tile_inputs(self.tile_source(dataset), cancel)
+            records = []
+            for record in run["images"]:
+                current = {key: value for key, value in record.items() if key not in ("annotation", "annotation_error")}
+                current.update(pairs.get(images / record["image"], {
+                    "annotation_error": "推理图片已不在所选数据集的扫描清单中。",
+                }))
+                records.append(current)
+            run["images"] = records
+            run["mapped_annotations"] = True
+        return run, annotations, verified
 
-        directory = self.directory(run_id)
-        report = evaluate(directory, run, annotations, progress=progress)
+    def preview_comparison(self, run_id, data, *, cancel=None, progress=None):
+        run, annotations, verified = self.comparison_inputs(run_id, data, cancel=cancel)
+        counts = inspect_human_annotations(run["images"], annotations,
+                                           mapped="tile_dataset" in run or run.get("mapped_annotations", False),
+                                           cancel=cancel, progress=progress)
+        return counts, verified or bool(counts["labelled"] + counts["empty"])
+
+    def calculate(self, run_id, data, *, progress=None):
+        run, annotations, verified = self.comparison_inputs(run_id, data)
+        return self.write_comparison_report(self.directory(run_id), run, annotations, progress=progress,
+                                            require_paired=not verified)
+
+    @staticmethod
+    def write_comparison_report(directory, run, annotations, *, progress=None, cancel=None, require_paired=False):
+        report = evaluate(directory, run, annotations, progress=progress, cancel=cancel, require_paired=require_paired)
+        check_cancelled(cancel)
         report_id = uuid4().hex[:12]
         report["id"] = report_id
         write_json(directory / "reports" / f"{report_id}.json", report)

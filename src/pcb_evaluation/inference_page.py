@@ -27,7 +27,8 @@ class InferencePage(ReviewPanel):
     def describe_run(run):
         when = run["created_at"][:19].replace("T", " ")
         weight = run["weights"]
-        mode = "补分类" if "source_run_id" in run else ("检测后分类" if run.get("classification_models") else "检测")
+        mode = ("补分类" if "source_run_id" in run else "2×3测试文件" if run.get("tile_comparison") else
+                "检测后分类" if run.get("classification_models") else "检测")
         return f"{when}  ·  {weight}  ·  {run['total']} 张  ·  {mode}", weight
 
     def set_runs(self, records, preferred=None):

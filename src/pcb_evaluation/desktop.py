@@ -40,7 +40,7 @@ from .store import Runs
 from .supplemental_data_page import SupplementalDataPage
 from .tasks import TaskExecutor
 from .training_split_page import TrainingSplitPage
-from .workbench_widgets import CatalogController, DatasetPicker
+from .workbench_widgets import CatalogController, DatasetPicker, WorkbenchTask
 from .yolo_test_dialog import YoloTestDialog
 
 
@@ -378,6 +378,16 @@ class EvaluationWindow(QMainWindow):
 
     def create_annotation_comparison(self):
         panel, comparison_layout = self.collapsible_task("人工标注比对", "annotationDisclosure")
+        self.comparison_tabs = QTabWidget()
+        tiles, existing = QWidget(), QWidget()
+        self.create_tile_comparison(QVBoxLayout(tiles))
+        self.create_saved_comparison(QVBoxLayout(existing))
+        self.comparison_tabs.addTab(tiles, "裁片推理并比对")
+        self.comparison_tabs.addTab(existing, "已有推理记录比对")
+        comparison_layout.addWidget(self.comparison_tabs)
+        return panel
+
+    def create_saved_comparison(self, layout):
         inputs = QHBoxLayout()
 
         self.run_selector = QComboBox()
@@ -392,21 +402,77 @@ class EvaluationWindow(QMainWindow):
         inputs.addLayout(run_field, 1)
         self.annotations = PathField("人工标注目录", "选择与原图子目录结构一致的标注目录")
         inputs.addWidget(self.annotations, 1)
-        annotation_datasets = DatasetPicker(self.catalog)
-        annotation_datasets.bind(self.annotations, part="annotations")
-        comparison_layout.addWidget(annotation_datasets.with_import())
-        comparison_layout.addLayout(inputs)
+        self.annotation_datasets = DatasetPicker(self.catalog)
+        self.annotation_datasets.bind(self.annotations, part="annotations")
+        layout.addWidget(self.annotation_datasets.with_import())
+        layout.addLayout(inputs)
+        self.comparison_source = label("", "muted", wrap=True)
+        layout.addWidget(self.comparison_source)
         footer = QHBoxLayout()
-        matching = label(f"同图同类  ·  IoU ≥ {MATCH_IOU:.2f}  ·  缺少人工 JSON 时，模型框计为误检", "muted", wrap=True)
-        matching.setToolTip("同一张图中的同类检测框和人工标注框按 IoU 做一对一匹配。")
-        footer.addWidget(matching, 1)
-        self.calculate_button = button("计算比对指标", self.start_evaluation)
+        footer.addWidget(label(f"同图同类 · 匹配 IoU ≥ {MATCH_IOU:.2f} · 同批缺 JSON 按 OK 统计", "muted", wrap=True), 1)
+        self.check_comparison_button = button("校验配对", self.check_comparison)
+        footer.addWidget(self.check_comparison_button)
+        self.calculate_button = button("计算比对指标", self.start_evaluation, "primary")
         footer.addWidget(self.calculate_button)
-        comparison_layout.addLayout(footer)
+        layout.addLayout(footer)
         self.comparison_progress = WorkProgress("人工标注比对进度")
-        comparison_layout.addWidget(self.comparison_progress)
+        layout.addWidget(self.comparison_progress)
+        self.comparison_preview = WorkbenchTask(layout, "已有记录配对校验", self.tasks)
+        self.checked_comparison = None
+        self.annotations.input.textChanged.connect(self.reset_comparison_check)
+        self.annotation_datasets.currentIndexChanged.connect(self.reset_comparison_check)
         self.run_selector.currentIndexChanged.connect(self.change_run)
-        return panel
+
+    def create_tile_comparison(self, layout):
+        self.tile_datasets = DatasetPicker(self.catalog)
+        layout.addWidget(self.tile_datasets.with_import())
+        self.tile_source = label("", "muted", wrap=True)
+        layout.addWidget(self.tile_source)
+        tiles = QHBoxLayout()
+        self.tile_weights = PathField("检测权重", "选择直接检测裁片的模型权重", "PyTorch 权重 (*.pt)", inline=True)
+        tiles.addWidget(self.tile_weights, 1)
+        self.tile_button = button("推理并比对", self.start_tile_comparison, "primary")
+        tiles.addWidget(self.tile_button)
+        layout.addLayout(tiles)
+        settings, settings_layout = self.collapsible_task("裁片推理参数", "tileInferenceDisclosure")
+        self.tile_inference_inputs = {}
+        settings_layout.addLayout(self.create_inference_inputs(self.tile_inference_inputs))
+        layout.addWidget(settings)
+        self.tile_status = label("每张已裁剪图片直接推理。空标注和缺配对 JSON 的裁片均按 OK 统计。",
+                                 "muted", wrap=True)
+        layout.addWidget(self.tile_status)
+        self.tile_progress = WorkProgress("裁片推理与人工标注比对进度")
+        layout.addWidget(self.tile_progress)
+        self.tile_preview = WorkbenchTask(layout, "裁片样本校验", self.tasks,
+                                         status_actions=(button("校验裁片", self.check_tiles),))
+        self.tile_datasets.currentIndexChanged.connect(self.show_tile_source)
+        self.show_tile_source()
+
+    def show_tile_source(self):
+        dataset = self.tile_datasets.selected_dataset()
+        if dataset:
+            root = Path(dataset.root)
+            self.tile_source.setText(f"裁片目录　{root / dataset.images}\n人工 JSON　{root / dataset.annotations}")
+        else:
+            self.tile_source.setText("请选择包含已裁剪图片的人工标注数据集。")
+        self.tile_preview.status.clear()
+
+    @staticmethod
+    def pairing_summary(counts):
+        paired = counts["labelled"] + counts["empty"]
+        return (f"有效配对 {paired:,} / {counts['total']:,} 张 · 空标注 {counts['empty']:,} 张"
+                f" · 缺 JSON {counts['missing']:,} 张 · 待确认 {counts['pending']:,} 张"
+                f" · 无效标注 {counts['invalid']:,} 张")
+
+    def check_tiles(self):
+        dataset = self.tile_datasets.selected_dataset()
+        if dataset is None:
+            self.tile_preview.status.setText("请先选择裁片数据集。")
+            return
+        self.tile_preview.start("正在校验裁片和人工 JSON…", self.store.preview_tile_comparison,
+                                lambda counts: self.tile_preview.status.setText(self.pairing_summary(counts)
+                                if self.tile_datasets.selected_dataset() == dataset else ""),
+                                dataset, progress=self.tile_preview.progress.record)
 
     def create_saved_classification_panel(self):
         panel, layout = self.collapsible_task("使用已有检测模型进行分类", "savedClassificationDisclosure")
@@ -427,11 +493,13 @@ class EvaluationWindow(QMainWindow):
         layout.addLayout(actions)
         return panel
 
-    def create_inference_inputs(self):
+    def create_inference_inputs(self, controls=None):
         dimensions = QSpinBox()
         dimensions.setRange(1, 2**31 - 1)
         dimensions.setSingleStep(32)
-        self.inference_inputs = {"imgsz": dimensions, "conf": QDoubleSpinBox(), "iou": QDoubleSpinBox()}
+        if controls is None:
+            controls = self.inference_inputs = {}
+        controls.update(imgsz=dimensions, conf=QDoubleSpinBox(), iou=QDoubleSpinBox())
         row = QHBoxLayout()
         fields = (
             ("imgsz", "推理尺寸 (imgsz)", "传给模型的推理尺寸。"),
@@ -439,7 +507,7 @@ class EvaluationWindow(QMainWindow):
             ("iou", "NMS IoU", "模型预测框去重使用的重叠阈值。"),
         )
         for key, title, hint in fields:
-            control = self.inference_inputs[key]
+            control = controls[key]
             control.setKeyboardTracking(False)
             control.setToolTip(hint)
             control.setAccessibleName(title)
@@ -447,6 +515,7 @@ class EvaluationWindow(QMainWindow):
                 control.setRange(0.0, 1.0)
                 control.setDecimals(3)
                 control.setSingleStep(0.01)
+            control.setValue(INFERENCE[key])
             name = label(title, "fieldLabel")
             name.setBuddy(control)
             field = QVBoxLayout()
@@ -454,7 +523,6 @@ class EvaluationWindow(QMainWindow):
             field.addWidget(name)
             field.addWidget(control)
             row.addLayout(field, 1)
-        self.set_inference_inputs(INFERENCE)
         return row
 
     def set_inference_inputs(self, settings):
@@ -623,7 +691,7 @@ class EvaluationWindow(QMainWindow):
             for run in choices:
                 when = run["created_at"][:19].replace("T", " ")
                 name = Path(run["weights"]).name
-                mode = "  ·  补分类" if "source_run_id" in run else ""
+                mode = "  ·  补分类" if "source_run_id" in run else ("  ·  2×3测试文件" if run.get("tile_comparison") else "")
                 selector.addItem(f"{when}  ·  {name}  ·  {run['total']} 张{mode}", run["id"])
             index = selector.findData(previous)
             if selector.count():
@@ -636,12 +704,16 @@ class EvaluationWindow(QMainWindow):
 
     def change_run(self):
         run_id = self.run_selector.currentData()
-        self.calculate_button.setEnabled(bool(run_id) and self.calculation is None)
+        self.reset_comparison_check()
         self.set_report(None)
         if not run_id:
+            self.comparison_source.setText("暂无已完成的推理记录。")
             return
+        run = self.store.status(run_id)
+        mode = "裁片直接推理" if run.get("tile_comparison") else "原图六宫格推理"
+        self.comparison_source.setText(f"{mode} · {run['total']:,} 张\n推理图片　{run['source']}")
         if self.active_run is None:
-            self.show_progress(self.store.status(run_id))
+            self.show_progress(run)
         saved = self.store.report(run_id, "latest")
         if saved:
             self.annotations.input.setText(saved["annotations"])
@@ -651,11 +723,68 @@ class EvaluationWindow(QMainWindow):
         elif saved and saved.get("version") != REPORT_VERSION:
             self.notice("这次推理已有旧口径报告，展开「人工标注比对」可重新计算。")
 
-    def start_inference(self):
+    def comparison_selection(self):
+        return (self.run_selector.currentData(), self.annotations.input.text().strip(),
+                self.annotation_datasets.selected_dataset())
+
+    def reset_comparison_check(self):
+        self.checked_comparison = None
+        self.calculate_button.setEnabled(False)
+        run_id, annotations, _dataset = self.comparison_selection()
+        self.check_comparison_button.setEnabled(bool(run_id and annotations) and self.calculation is None)
+        self.comparison_preview.status.clear()
+
+    def check_comparison(self):
+        selection = self.comparison_selection()
+        run_id, annotations, dataset = selection
+        if not run_id or not annotations or self.calculation is not None:
+            return
+        self.calculate_button.setEnabled(False)
+        self.checked_comparison = None
+
+        def checked(result):
+            if selection != self.comparison_selection():
+                self.comparison_preview.status.clear()
+                return
+            counts, safe = result
+            message = self.pairing_summary(counts)
+            if safe and counts["labelled"] + counts["empty"] + counts["missing"]:
+                self.checked_comparison = selection
+                self.calculate_button.setEnabled(self.calculation is None)
+            elif not safe:
+                message += "\n零配对。请核对推理图片目录，或选择对应的已登记数据集。"
+            self.comparison_preview.status.setText(message)
+
+        self.comparison_preview.start("正在校验推理记录和人工 JSON…", self.store.preview_comparison, checked,
+                                      run_id, {"annotations": annotations, "dataset": dataset},
+                                      progress=self.comparison_preview.progress.record)
+
+    def detection_settings(self, controls=None):
         settings = {}
-        for key, control in self.inference_inputs.items():
+        for key, control in (self.inference_inputs if controls is None else controls).items():
             control.interpretText()
             settings[key] = control.value()
+        return settings
+
+    def start_tile_comparison(self):
+        if self.active_run or self.calculation is not None:
+            self.tile_status.setText("请等待当前推理或比对任务结束。")
+            return
+        dataset = self.tile_datasets.selected_dataset()
+        if dataset is None:
+            self.tile_status.setText("请在上方选择人工标注数据集。")
+            return
+        try:
+            run = self.store.start_tile_comparison(dataset, self.tile_weights.input.text(),
+                                                   self.detection_settings(self.tile_inference_inputs))
+        except (ValueError, OSError) as error:
+            self.tile_status.setText(str(error))
+            return
+        self.notice()
+        self.track_inference(run)
+
+    def start_inference(self):
+        settings = self.detection_settings()
         classifiers = None
         if self.classify_after_detection.isChecked():
             classifiers = {route: spec for route, spec in self.current_classifier_settings().items() if spec["weights"]}
@@ -696,15 +825,17 @@ class EvaluationWindow(QMainWindow):
     def update_inference_controls(self):
         busy = self.active_run is not None
         self.run_button.setEnabled(not busy)
+        self.tile_button.setEnabled(not busy)
         self.saved_classification_button.setEnabled(not busy and bool(self.saved_run_selector.currentData()))
         self.inference_page.set_inference_busy(busy)
 
     def show_progress(self, run):
         status = run["status"]
         saved = "source_run_id" in run
+        tiles = run.get("tile_comparison") and not saved
         classifiers = run.get("classification_models", {})
         mode = f"  ·  分类模型 {'、'.join(classifiers)}" if classifiers else ""
-        self.progress_settings.setText(inference_caption(run["inference"]) + mode)
+        self.progress_settings.setText(inference_caption(run["inference"]) + mode + ("  ·  裁片直接推理" if tiles else ""))
         self.progress_settings.show()
         self.results_button.setEnabled(status == "completed")
         self.progress_bar.setVisible(status in ("running", "completed"))
@@ -717,8 +848,14 @@ class EvaluationWindow(QMainWindow):
             self.progress_bar.refresh()
             self.progress_status.setText(
                 f"已处理 {run['completed']} / {total} 张  ·  {run['current']}" if total
-                else ("正在读取检测记录并加载分类模型…" if saved else "正在扫描原图并加载模型…")
+                else ("正在读取检测记录并加载分类模型…" if saved else
+                      "正在扫描裁片并加载模型…" if tiles else "正在扫描原图并加载模型…")
             )
+            if tiles:
+                self.tile_progress.record(run["completed"], total or None)
+                self.tile_progress.refresh()
+                self.tile_progress.show()
+                self.tile_status.setText(self.progress_status.text())
             if saved:
                 self.saved_classification_progress.record(run["completed"], total or None)
                 self.saved_classification_progress.refresh()
@@ -736,20 +873,28 @@ class EvaluationWindow(QMainWindow):
             if run["failures"]:
                 fill_table(self.failures, [(f["image"], f["error"]) for f in run["failures"]])
                 self.failures.show()
+            if tiles:
+                self.tile_progress.complete()
+                self.tile_status.setText("裁片推理和人工标注比对完成，预测结果已单独保存。")
         else:
             self.progress_status.setText(run.get("error", "推理未完成。"))
+            if tiles:
+                self.tile_progress.hide()
+                self.tile_status.setText(self.progress_status.text())
 
     def start_evaluation(self):
-        run_id = self.run_selector.currentData()
-        if not run_id or self.calculation is not None:
+        selection = self.comparison_selection()
+        run_id, annotations, dataset = selection
+        if not run_id or self.calculation is not None or self.checked_comparison != selection:
             return
         self.notice()
         self.calculate_button.setEnabled(False)
         self.calculate_button.setText("正在计算…")
         self.run_selector.setEnabled(False)
+        self.check_comparison_button.setEnabled(False)
         self.comparison_progress.begin()
         self.calculation = self.executor.submit(
-            self.store.calculate, run_id, {"annotations": self.annotations.input.text()},
+            self.store.calculate, run_id, {"annotations": annotations, "dataset": dataset},
             progress=self.comparison_progress.record,
         )
 
@@ -796,6 +941,8 @@ class EvaluationWindow(QMainWindow):
                 if run["status"] == "completed":
                     if self.calculation is None:
                         self.refresh_runs(run["id"])
+                        if run.get("tile_comparison") and "source_run_id" not in run:
+                            self.navigate(self.report_index)
                     elif "source_run_id" in run:
                         self.inference_page.set_runs(self.list_runs(), run["id"])
                 if "source_run_id" in run:
@@ -893,6 +1040,8 @@ class EvaluationWindow(QMainWindow):
     def close_workers(self):
         self.store.close()
         self.executor.shutdown(wait=False, cancel_futures=True)
+        self.tile_preview.close()
+        self.comparison_preview.close()
         self.inference_page.close()
         self.production_page.close()
         self.dataset_stats_page.close()

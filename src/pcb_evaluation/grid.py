@@ -15,7 +15,10 @@ def find_images(source, recursive=False):
     if not source.is_dir():
         raise ValueError("图片路径不存在：" + str(source))
     iterator = source.rglob("*") if recursive else source.iterdir()
-    images = sorted(p for p in iterator if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+    return validate_prediction_names(sorted(p for p in iterator if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES))
+
+
+def validate_prediction_names(images):
     # 同目录同主名不同后缀会共用一个 JSON，必须先排除歧义。
     targets = {}
     for image in images:

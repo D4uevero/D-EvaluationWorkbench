@@ -1192,6 +1192,170 @@ def test_window_waits_for_active_dataset_scan_after_confirming_exit(tmp_path, qt
         window.close()
 
 
+def test_saved_comparison_rejects_zero_matches_until_image_source_is_verified(tmp_path, qt_app):
+    from time import monotonic, sleep
+
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source, annotations = tmp_path / "images", tmp_path / "labels"
+    source.mkdir()
+    annotations.mkdir()
+    image = source / "board.png"
+    Image.new("RGB", (16, 16)).save(image)
+    store = Runs(tmp_path / "runs")
+    run_id = "000000000001"
+    write_json(store.directory(run_id) / "manifest.json", {
+        "id": run_id, "source": str(source), "created_at": "2026-12-01", "status": "completed",
+        "weights": "detector.pt", "weights_sha256": "test", "inference": {"imgsz": 640, "conf": 0.25, "iou": 0.7},
+        "images": [{"image": image.name, "state": "ok", "boxes": 0, "size": [16, 16], "version": file_version(image)}],
+    })
+    window = EvaluationWindow(store)
+    try:
+        window.comparison_tabs.setCurrentIndex(1)
+        assert window.comparison_tabs.widget(0).isAncestorOf(window.tile_weights)
+        assert window.comparison_tabs.widget(1).isAncestorOf(window.run_selector)
+        assert str(source) in window.comparison_source.text()
+        window.annotations.input.setText(str(annotations))
+
+        def check_pairing():
+            window.check_comparison_button.click()
+            deadline = monotonic() + 5
+            while window.comparison_preview.pending is not None and monotonic() < deadline:
+                qt_app.processEvents()
+                sleep(0.02)
+            assert window.comparison_preview.pending is None
+
+        assert not window.calculate_button.isEnabled()
+        check_pairing()
+        assert "零配对" in window.comparison_preview.status.text()
+        assert not window.calculate_button.isEnabled()
+        with pytest.raises(ValueError, match="没有有效的同图人工 JSON"):
+            store.calculate(run_id, {"annotations": str(annotations)})
+
+        dataset = Dataset.from_paths(tmp_path, images="images", annotations="labels")
+        window.catalog.add(dataset)
+        window.annotation_datasets.select(dataset)
+        check_pairing()
+        assert "缺 JSON 1 张" in window.comparison_preview.status.text()
+        assert window.calculate_button.isEnabled()
+        report = store.calculate(run_id, {"annotations": str(annotations), "dataset": dataset})
+        assert report["summary"]["confirmed_ok"] == 1
+        assert report["images"][0]["truth"] == []
+
+        write_json(annotations / "reviewed.json", {"imagePath": "board.png", "shapes": [
+            {"label": "hanmian", "shape_type": "rectangle", "points": [[1, 1], [8, 8]]},
+        ]})
+        report = store.calculate(run_id, {"annotations": str(annotations), "dataset": dataset})
+        assert report["overall"]["fn"] == 1
+        assert report["images"][0]["annotation"] == "reviewed.json"
+    finally:
+        window.close()
+
+
+def test_tile_comparison_runs_selected_crops_and_counts_missing_labels_as_ok(tmp_path, qt_app, monkeypatch):
+    from time import monotonic, sleep
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from pcb_evaluation import evaluation
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+    from pcb_evaluation.xanylabeling import annotation_document, rectangle_shape
+
+    source = tmp_path / "dataset"
+    images, labels = source / "images" / "batch", source / "labels"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    names = ["defect", "ok", "okquiet", "missing", "missingquiet", "pending"]
+    for name in names:
+        Image.new("RGB", (32, 24), (0 if name.endswith("quiet") else 255, 0, 0)).save(images / f"{name}.png")
+    manual = labels / "defect-manual.json"
+    write_json(manual, annotation_document("batch/defect.png", (32, 24), [
+        rectangle_shape("hanmian;yanghua", (1, 1, 12, 14)),
+    ]))
+    for name in ("ok", "okquiet", "pending"):
+        document = annotation_document(f"batch/{name}.png", (32, 24), [])
+        if name == "pending":
+            document["pcb_preannotation_pending"] = True
+        write_json(labels / f"{name}.json", document)
+    original = manual.read_bytes()
+    weights = tmp_path / "detector.pt"
+    weights.write_bytes(b"test weights")
+    calls = []
+
+    class Detector:
+        task = "detect"
+        names = {0: "hanmian"}
+
+        def __init__(self, model_path):
+            assert model_path == str(weights)
+
+        def predict(self, source, **options):
+            assert isinstance(source, Image.Image) and source.size == (32, 24)
+            assert options["conf"] == 0.31
+            calls.append(source.size)
+            hit = bool(source.getpixel((0, 0))[0])
+
+            def tensor(values):
+                return SimpleNamespace(cpu=lambda: np.asarray(values))
+
+            boxes = SimpleNamespace(xyxy=tensor([[1, 1, 12, 14]] if hit else []),
+                                    conf=tensor([0.9] if hit else []), cls=tensor([0] if hit else []))
+            return [SimpleNamespace(orig_shape=(24, 32), boxes=boxes, names=self.names)]
+
+    monkeypatch.setattr(evaluation, "yolo_factory", lambda: Detector)
+    store = Runs(tmp_path / "runs")
+    window = EvaluationWindow(store)
+    try:
+        dataset = Dataset.from_paths(source, images="images", annotations="labels")
+        window.catalog.add(dataset)
+        assert window.comparison_tabs.currentIndex() == 0
+        window.tile_datasets.select(dataset)
+        window.tile_weights.input.setText(str(weights))
+        window.tile_inference_inputs["conf"].setValue(0.31)
+        window.tile_button.click()
+        run_id = window.active_run
+        assert run_id, window.tile_status.text()
+        deadline = monotonic() + 10
+        while window.active_run and monotonic() < deadline:
+            window.poll()
+            sleep(0.02)
+        assert window.active_run is None
+        assert store.status(run_id)["status"] == "completed", window.tile_status.text()
+        report = store.report(run_id, "latest")
+        assert window.report == report and window.evaluation_tabs.currentIndex() == window.report_index
+        assert len(calls) == len(names)
+        assert report["parameters"]["grid"] == [1, 1] and report["parameters"]["label_level"] == "coarse"
+        assert [report["overall"][key] for key in ("tp", "fp", "fn")] == [1, 2, 0]
+        assert {key: report["summary"][key] for key in ("evaluated", "evaluated_missing_annotations", "pending",
+                                                        "confirmed_ok", "ok_with_predictions")} == {
+            "evaluated": 5, "evaluated_missing_annotations": 2, "pending": 1,
+            "confirmed_ok": 4, "ok_with_predictions": 2,
+        }
+        rows = {item["image"]: item for item in report["images"]}
+        assert rows["batch/defect.png"]["truth"][0]["full_label"] == "hanmian;yanghua"
+        for name in ("missing", "missingquiet"):
+            assert rows[f"batch/{name}.png"]["annotation_missing"]
+            assert rows[f"batch/{name}.png"]["truth"] == [] and not rows[f"batch/{name}.png"]["problems"]
+        assert read_json(store.directory(run_id) / "predictions/batch/defect.json")["shapes"][0]["label"] == "hanmian"
+        assert manual.read_bytes() == original
+        assert not list(images.glob("*.json"))
+
+        write_json(labels / "missing-reviewed.json", annotation_document("batch/missing.png", (32, 24), [
+            rectangle_shape("hanmian;yanghua", (1, 1, 12, 14)),
+        ]))
+        refreshed = store.calculate(run_id, {"annotations": str(labels)})
+        assert refreshed["overall"]["tp"] == 2
+        assert refreshed["summary"]["evaluated_missing_annotations"] == 1
+        assert len(calls) == len(names)
+    finally:
+        store.cancel.set()
+        store.executor.shutdown(wait=True)
+        window.close()
+
+
 def test_cancelled_inference_persists_interrupted_status(tmp_path, monkeypatch):
     from pcb_evaluation import evaluation
 

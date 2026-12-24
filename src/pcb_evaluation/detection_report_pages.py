@@ -147,6 +147,8 @@ class DetectionReportPages:
         message = ""
         if report is None:
             message = "计算检测评估指标后，可在这里查看对应的误检和漏检。"
+        elif report.get("tile_comparison") and not report["summary"]["evaluated"]:
+            message = "没有可参与比对的裁片，请查看「待标注与异常」。"
         elif not report["issues"]:
             message = "当前报告中误检 0 项，漏检 0 项。"
         self.show_notice(message)
@@ -160,7 +162,8 @@ class DetectionReportPages:
             for entry in report["classes"]:
                 self.class_selector.addItem(entry["label"], entry["label"])
             summary, parameters = report["summary"], report["parameters"]
-            settings = f"2×3  ·  {inference_caption(parameters)}"
+            mode = "裁片直接推理" if parameters.get("grid") == [1, 1] else "2×3"
+            settings = f"{mode}  ·  {inference_caption(parameters)}"
             if manual:
                 pending = summary.get("review_pending", summary["inferred"] - summary["evaluated"])
                 reviewed_empty = summary.get("reviewed_empty_predictions", summary["empty_predictions"])
@@ -168,10 +171,26 @@ class DetectionReportPages:
                                             f"  ·  待确认 {pending} 张")
                 self.coverage.setText(f"无框图已复核 {reviewed_empty} 张  ·  推理失败 {summary['inference_failed']} 张")
                 self.metadata.setText(f"模型权重　{report['weights']}\n逐图确认模型框和手绘漏检框\n{settings}")
+            elif report.get("tile_comparison"):
+                label_level = "按大类" if parameters["label_level"] == "coarse" else "按完整标签"
+                self.report_summary.setText(f"2×3测试文件  ·  参与统计 {summary['evaluated']} / {summary['images']} 张裁片"
+                                            f"  ·  {label_level}")
+                self.coverage.setText(f"OK 图 {summary['confirmed_ok']} 张"
+                                      f"  ·  OK 图有预测框 {summary['ok_with_predictions']} 张"
+                                      f"  ·  缺人工 JSON 按 OK {summary['evaluated_missing_annotations']} 张"
+                                      f"  ·  待确认 {summary['pending']} 张"
+                                      f"  ·  标注无效 {summary['annotation_invalid']} 张"
+                                      f"  ·  推理失败 {summary['inference_failed']} 张"
+                                      f"  ·  推理记录不可用 {summary['prediction_invalid']} 张")
+                self.metadata.setText(f"模型权重　{report['weights']}\n人工标注　{report['annotations']}\n"
+                                      f"{settings}  ·  匹配 IoU {parameters['match_iou']:.2f}")
             else:
                 self.report_summary.setText(f"人工标注比对  ·  参与统计 {summary['evaluated']} 张  ·  有模型框 "
                                             f"{summary['with_predictions']} 张  ·  扫描原图 {summary['images']} 张")
-                self.coverage.setText(f"纳入模型无框图 {summary['evaluated_empty_predictions']} 张"
+                ok_summary = (f"OK 图 {summary['confirmed_ok']} 张  ·  OK 图有预测框 {summary['ok_with_predictions']} 张"
+                              if "confirmed_ok" in summary else
+                              f"纳入模型无框图 {summary['evaluated_empty_predictions']} 张")
+                self.coverage.setText(ok_summary +
                                       f"  ·  缺人工 JSON 按空标注 {summary['evaluated_missing_annotations']} 张"
                                       f"  ·  待标注 {summary['pending']} 张"
                                       f"  ·  推理失败 {summary['inference_failed']} 张"

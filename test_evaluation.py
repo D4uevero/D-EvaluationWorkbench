@@ -104,9 +104,10 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(runs.report(run_id, legacy_id), legacy)
             self.assertEqual(progress, [(done, 10) for done in range(11)])
             self.assertEqual(report["summary"], {
-                "images": 10, "inferred": 9, "empty_predictions": 3, "with_predictions": 6, "evaluated": 6,
-                "evaluated_empty_predictions": 2, "evaluated_missing_annotations": 1,
-                "pending": 1, "inference_failed": 1, "annotation_invalid": 1, "prediction_invalid": 1,
+                "images": 10, "inferred": 9, "empty_predictions": 3, "with_predictions": 6, "evaluated": 7,
+                "evaluated_empty_predictions": 3, "evaluated_missing_annotations": 2,
+                "pending": 0, "inference_failed": 1, "annotation_invalid": 1, "prediction_invalid": 1,
+                "confirmed_ok": 5, "ok_with_predictions": 3,
             })
             self.assertEqual([report["overall"][key] for key in ("tp", "fp", "fn")], [1, 5, 2])
             self.assertAlmostEqual(report["overall"]["f1"], 2 / 9)
@@ -119,7 +120,8 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(report_images["批次B/01.png"]["predictions"], [])
             self.assertEqual(report_images["批次B/02.png"]["truth"], [])
             self.assertTrue(report_images["批次B/03.png"]["annotation_missing"])
-            self.assertEqual(report_images["批次B/06.png"]["problems"][0][0], "pending")
+            self.assertTrue(report_images["批次B/06.png"]["annotation_missing"])
+            self.assertEqual(report_images["批次B/06.png"]["truth"], [])
             self.assertEqual(report_images["批次B/07.png"]["problems"][0][0], "prediction_invalid")
             self.assertFalse((run_dir / "predictions/批次B/01.json").exists())
             for image, issue_type in (("批次B/01.png", "fn"), ("批次B/03.png", "fp")):

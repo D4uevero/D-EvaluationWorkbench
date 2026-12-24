@@ -215,7 +215,8 @@ def calculate_manual_report(runs, run_id, *, progress=None):
     report = {
         "id": uuid4().hex[:12], "run_id": run_id, "version": MANUAL_REPORT_VERSION, "mode": MANUAL_MODE,
         "created_at": timestamp(), "source": run["source"], "weights": run["weights"],
-        "weights_sha256": run["weights_sha256"], "parameters": {**run["inference"], "grid": [2, 3]},
+        "weights_sha256": run["weights_sha256"],
+        "parameters": {**run["inference"], "grid": [1, 1] if "tile_dataset" in run else [2, 3]},
         "summary": {
             "images": len(records), "inferred": len(successful), "evaluated": len(confirmed),
             "with_predictions": len(successful) - empty, "empty_predictions": empty,

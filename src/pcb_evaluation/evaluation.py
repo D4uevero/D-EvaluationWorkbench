@@ -9,9 +9,11 @@ import runpy
 
 from . import grid
 from .classification import ROUTES, RegionClassifiers
+from .dataset_catalog import Dataset, scan_labelme
 from .file_io import IMAGE_FORMATS, file_version, open_image, read_json, write_json
 from .progress import measured
 from .tasks import check_cancelled
+from .training_transforms import coarse_label
 
 CLASSES = ROUTES
 INFERENCE = {"imgsz": 640, "conf": 0.25, "iou": 0.70, "max_det": 300}
@@ -49,11 +51,43 @@ def yolo_factory():
     return YOLO
 
 
+def tile_inputs(run, cancel):
+    dataset = Dataset(**run["tile_dataset"])
+    root, images, annotations = dataset.directories()
+    if images != Path(run["source"]) or annotations != Path(run["annotations"]):
+        raise ValueError("裁片或人工标注目录已更改，请重新选择数据集。")
+    scan = scan_labelme(dataset, cancel, workers=4)
+    pairs = {}
+    for sample in scan.samples:
+        check_cancelled(cancel)
+        image = root / sample.image
+        if sample.ambiguous:
+            pairs[image] = {"annotation_error": "人工 JSON 配对有歧义或标注无效。"}
+        elif sample.annotation is not None:
+            pairs[image] = {"annotation": (root / sample.annotation).relative_to(annotations).as_posix()}
+        else:
+            pairs[image] = {}
+    return grid.validate_prediction_names(list(pairs)), pairs
+
+
+def predict_tile(model, image, image_name, options):
+    result, = model.predict(source=image, **options)
+    if tuple(result.orig_shape) != (image.height, image.width):
+        raise ValueError("检测结果尺寸与裁片尺寸不一致。")
+    return grid.build_annotation(result, image_name)
+
+
 def run_inference(run_dir, run, grid_script, progress, *, cancel=None):
     YOLO = yolo_factory()
-    grid_functions = runpy.run_path(str(grid_script)) if grid_script else vars(grid)
     source = Path(run["source"])
-    images = grid_functions["find_images"](source, recursive=True)
+    pairs = {}
+    if "tile_dataset" in run:
+        images, pairs = tile_inputs(run, cancel)
+        predict = predict_tile
+    else:
+        grid_functions = runpy.run_path(str(grid_script)) if grid_script else vars(grid)
+        images = grid_functions["find_images"](source, recursive=True)
+        predict = grid_functions["predict_grid"]
     check_cancelled(cancel)
     if not images:
         raise ValueError("图片目录中没有支持的图片。")
@@ -69,6 +103,10 @@ def run_inference(run_dir, run, grid_script, progress, *, cancel=None):
         raise ValueError("加载模型时权重文件发生变化，请重新运行。")
     if model.task != "detect":
         raise ValueError(f"请选择目标检测模型的 .pt 权重，当前模型任务为 {model.task}。")
+    if "tile_dataset" in run:
+        names = model.names
+        names = names.values() if isinstance(names, dict) else names
+        run["label_level"] = "coarse" if names and all(name in CLASSES for name in names) else "full"
 
     options = dict(run["inference"], save=False, verbose=False)
     classifiers = RegionClassifiers(run["classification_models"], YOLO) if run.get("classification_models") else None
@@ -76,14 +114,14 @@ def run_inference(run_dir, run, grid_script, progress, *, cancel=None):
     for index, image in enumerate(images, start=1):
         check_cancelled(cancel)
         relative = image.relative_to(source)
-        record = {"image": relative.as_posix()}
+        record = {"image": relative.as_posix(), **pairs.get(image, {})}
         try:
             version = file_version(image)
             with open_image(image, formats=IMAGE_FORMATS) as original:
                 if original.getexif().get(274, 1) != 1:
                     raise ValueError("图片含 EXIF 旋转信息，请将图片转正并移除方向信息后重新运行。")
                 rgb = original.convert("RGB")
-                annotation = grid_functions["predict_grid"](model, rgb, image.name, options)
+                annotation = predict(model, rgb, image.name, options)
                 if classifiers is not None and annotation["shapes"]:
                     classifiers.annotate(rgb, annotation["shapes"])
             if file_version(image) != version:
@@ -288,18 +326,66 @@ def metrics(counts):
     }
 
 
-def evaluate(run_dir, run, annotations, *, progress=None):
+def human_truth(record, annotations, mapped):
+    image = Path(record["image"])
+    if mapped:
+        if record.get("annotation_error"):
+            return "invalid", [], record["annotation_error"]
+        if not record.get("annotation"):
+            return "missing", [], ""
+        relative = Path(record["annotation"])
+    else:
+        relative = image.with_suffix(".json")
+    try:
+        path = (annotations / relative).resolve()
+        if not path.is_relative_to(annotations):
+            raise ValueError("标注路径超出了人工标注目录。")
+        data = read_json(path)
+        if isinstance(data, dict) and data.get("pcb_preannotation_pending"):
+            return "pending", [], "标注尚未人工确认"
+        truth = decode_boxes(data, image, record.get("size"))
+        return ("labelled" if truth else "empty"), truth, ""
+    except FileNotFoundError:
+        return "missing", [], ""
+    except (ValueError, OSError, OverflowError, RecursionError) as exc:
+        return "invalid", [], f"人工标注无效：{exc}"
+
+
+def inspect_human_annotations(records, annotations, *, mapped=False, cancel=None, progress=None):
+    counts = Counter(total=len(records))
+    for record in measured(records, progress):
+        check_cancelled(cancel)
+        state, _, _ = human_truth(record, annotations, mapped)
+        counts[state] += 1
+    return counts
+
+
+def evaluate(run_dir, run, annotations, *, progress=None, cancel=None, require_paired=False):
     if not annotations.is_dir():
         raise ValueError(f"找不到人工标注目录：{annotations}")
     images = run["images"]
+    tiles = "tile_dataset" in run
+    mapped = tiles or run.get("mapped_annotations", False)
+    coarse = tiles and run.get("label_level") == "coarse"
     counts = defaultdict(Counter)
     summary = Counter()
     details = []
     issues = []
+    paired = 0
     for record in measured(images, progress):
+        check_cancelled(cancel)
         image = Path(record["image"])
         result = {"image": record["image"], "problems": []}
         details.append(result)
+        state, truth, detail = human_truth(record, annotations, mapped)
+        if state in ("labelled", "empty"):
+            paired += 1
+        elif state == "invalid":
+            result["problems"].append(["annotation_invalid", detail])
+            summary["annotation_invalid"] += 1
+        elif state == "pending":
+            result["problems"].append(["pending", detail])
+            summary["pending"] += 1
         if record["state"] == "failed":
             result["problems"].append(["inference_failed", f'推理失败：{record["error"]}'])
             summary["inference_failed"] += 1
@@ -308,19 +394,8 @@ def evaluate(run_dir, run, annotations, *, progress=None):
         has_predictions = record["boxes"] > 0
         summary["inferred"] += 1
         summary["with_predictions" if has_predictions else "empty_predictions"] += 1
-        annotation_missing = False
-        try:
-            truth = read_boxes(annotations / image.with_suffix(".json"), image, record.get("size"))
-        except FileNotFoundError:
-            annotation_missing = True
-            truth = []
-            if not has_predictions:
-                result["problems"].append(["pending", "无人工标注且模型无框"])
-                summary["pending"] += 1
-        except (ValueError, OSError, OverflowError) as exc:
-            result["problems"].append(["annotation_invalid", f"人工标注无效：{exc}"])
-            summary["annotation_invalid"] += 1
-
+        if result["problems"]:
+            continue
         try:
             if file_version(Path(run["source"]) / image) != record["version"]:
                 raise ValueError("原图已更改，请重新运行推理。")
@@ -332,16 +407,24 @@ def evaluate(run_dir, run, annotations, *, progress=None):
         if result["problems"]:
             continue
 
+        if coarse:
+            truth = [{**box, "full_label": box["label"], "label": coarse_label(box["label"])} for box in truth]
+        if not truth:
+            summary["confirmed_ok"] += 1
+            if predictions:
+                summary["ok_with_predictions"] += 1
         matches = match_boxes(predictions, truth)
         matched_truth = set(matches.values())
         result.update(
             truth=truth, predictions=predictions, matches=list(matches.items()),
             version=record["version"], size=record["size"],
         )
+        if mapped and state != "missing":
+            result["annotation"] = record["annotation"]
         summary["evaluated"] += 1
         if not has_predictions:
             summary["evaluated_empty_predictions"] += 1
-        if annotation_missing:
+        if state == "missing":
             result["annotation_missing"] = True
             summary["evaluated_missing_annotations"] += 1
         for kind, boxes, matched in (("fp", predictions, matches), ("fn", truth, matched_truth)):
@@ -353,18 +436,20 @@ def evaluate(run_dir, run, annotations, *, progress=None):
                     counts[box["label"]][kind] += 1
                     issues.append({"type": kind, "image_index": len(details) - 1, "box_index": index})
 
+    if require_paired and not paired:
+        raise ValueError("没有有效的同图人工 JSON，无法确认是同一批图片。请选择对应的数据集或标注目录。")
     class_names = [*CLASSES, *sorted(counts.keys() - set(CLASSES))]
     total = Counter()
     for count in counts.values():
         total.update(count)
-    return {
+    report = {
         "version": REPORT_VERSION,
         "run_id": run["id"],
         "created_at": timestamp(),
         "source": run["source"],
         "weights": run["weights"],
         "weights_sha256": run["weights_sha256"],
-        "parameters": {**run["inference"], "match_iou": MATCH_IOU, "grid": [2, 3]},
+        "parameters": {**run["inference"], "match_iou": MATCH_IOU, "grid": [1, 1] if tiles else [2, 3]},
         "annotations": str(annotations),
         "summary": {"images": len(images), **{
             key: summary[key] for key in ("inferred", "empty_predictions", "with_predictions", "evaluated",
@@ -376,3 +461,8 @@ def evaluate(run_dir, run, annotations, *, progress=None):
         "images": details,
         "issues": issues,
     }
+    if tiles:
+        report["tile_comparison"] = True
+        report["parameters"]["label_level"] = run.get("label_level", "full")
+    report["summary"].update({key: summary[key] for key in ("confirmed_ok", "ok_with_predictions")})
+    return report
