@@ -2,6 +2,16 @@
 
 在 Windows 双击项目目录里的「PCB Workbench」快捷方式打开桌面应用。左侧依次提供「数据管理」「数据预处理」「统计与划分」「模型评估」和「补充数据」。沿用当前项目的运行环境、评估记录和划分清单。
 
+## 项目管理与模型测试
+
+点击左侧「项目管理与模型测试」即可进入 Dataset Manager 的项目首页、图片浏览、数据预处理和模型测试页面。项目首页支持多个项目、独立数据集登记与扫描缓存。图片浏览支持批量标注编辑、矩形移动与大小调整；模型测试支持检测与实例分割模型、批量推理、自定义分块和人工标注比对。
+
+在项目首页选中一个 LabelMe 数据集，点击「所选数据集进入 PCB 工作台」，即可登记到工作台并浏览该数据集。两边使用同一批原始图片和标注路径，登记操作不复制图片、不改写标注。可以分别使用各自的扫描结果；直接修改标注后请刷新对应的扫描结果。切换窗口前需要结束正在进行的任务，避免两边同时修改同一批文件。
+
+工作台的运行记录仍存于 `runtime/`，项目管理的项目记录和扫描缓存分别位于 `runtime/Projects/` 和 `runtime/Cache/`。如有以前的独立项目记录，在关闭两个程序后可将原运行目录同名子目录复制到新项目的 `runtime/`，确保没有同名文件冲突。项目内记录的图片绝对路径保持有效时，无需重新登记原始数据。
+
+项目管理功能的详细说明见 [Dataset Manager 使用说明](docs/dataset-manager.md)。也可以在同一个虚拟环境中使用 `python -m dataset_manager` 独立启动项目管理界面。
+
 ## 从标注数据导出训练集
 
 1. 在「数据管理 → 图片与标注」点击「导入数据」，选择一批图片及 JSON 的共同根目录。图片和 JSON 分开存放时，用「更多选项设置」指定各自的子目录。数据集登记在 `runtime/datasets.json`，扫描后可按类别浏览并查看配对异常。选中数据集后点击「移除数据集」可取消登记，原文件保留。按 A/D 翻页，R 切换画框模式，W 修改选中标注的标签，Q 删除选中矩形，E 在确认后将当前标注 JSON 移入回收站。画布支持 Ctrl + 单击多选、Ctrl + A 全选和 Ctrl + 滚轮缩放。
@@ -15,9 +25,11 @@
 
 在「模型评估 → 缺陷复核」选择误检或漏检，点击「所选条目加入补充清单」。分类指标、生产评估和新生成的 YOLO 测试集评估也可从各自的错误明细加入样本。打开「补充数据 → 评估样本回流」，确认选中的原图并生成补充批次。已有完整人工真值的原图可直接进入增量划分，其余原图在批次内补标并确认。点击「交给增量划分…」，选用旧划分清单，检查新增建议后保存新增和合并清单。可分别导出新增 YOLO 或包含旧归属和新增样本的合并 YOLO。
 
-首次使用请联网双击 [setup_environment.bat](setup_environment.bat)。脚本使用电脑上已有的独立 64 位 Python 3.11–3.14。没有可用版本时，通过 WinGet 安装 Python 3.12，再创建项目自己的 `.venv` 并安装依赖。若 WinGet 不可用，可先从 python.org 安装 64 位 Python 3.12，再运行安装脚本。安装完成后，项目目录里会生成「PCB Workbench」快捷方式。它使用本项目的 `.venv` 启动，启动失败时可查看 `runtime/startup-error.log`，也可双击 [run.bat](run.bat) 在终端里查看报错。
+首次使用请联网双击 [setup_environment.bat](setup_environment.bat)。脚本使用电脑上已有的独立 64 位 Python 3.11–3.13。没有可用版本时，通过 WinGet 安装 Python 3.12，再创建项目自己的 `.venv` 并安装依赖。若 WinGet 不可用，可先从 python.org 安装 64 位 Python 3.12，再运行安装脚本。安装完成后，项目目录里会生成「PCB Workbench」快捷方式。它使用本项目的 `.venv` 启动，启动失败时可查看 `runtime/startup-error.log`，也可双击 [run.bat](run.bat) 在终端里查看报错。如果尚未创建项目环境，`run.bat` 会先运行安装脚本。
 
 装好 NVIDIA 驱动后，安装脚本会按显卡和驱动支持的 CUDA 版本，从 PyTorch 官方源安装匹配的 PyTorch 和 torchvision，并在 GPU 上验证运算。已有 CPU 版环境也可重新双击安装脚本升级。驱动未就绪或太旧时，先安装或更新 NVIDIA 驱动，再运行安装脚本。没有 NVIDIA 显卡的电脑可用 CPU 运行。
+
+需要手动选择推理后端时，可设置 `DATASET_MANAGER_TORCH_BACKEND` 为 `cpu`、`cu126`、`cu128` 或 `cu132`，再以 `-SetupOnly -ForceInstall` 参数运行 `scripts/bootstrap.ps1`。
 
 项目代码位于 `src/pcb_evaluation/`，启动逻辑位于 `scripts/`，运行记录默认写入 `runtime/runs/`。已经生成推理记录的旧 `runs/` 目录可直接继续使用。
 
@@ -30,6 +42,16 @@
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m pcb_evaluation
+```
+
+### 回归测试
+
+安装开发依赖后，在项目根目录同时运行两套项目的全部测试。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+$env:QT_QPA_PLATFORM = "offscreen"
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 ## OK 样本

@@ -1,4 +1,11 @@
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.python-version.local
+dist/
+*.spec
 runs/
 .venv/
 runtime/
