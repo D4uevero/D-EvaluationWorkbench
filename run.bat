@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 if exist "%~dp0.venv\Scripts\python.exe" (
-    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap.ps1" -Check
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap.ps1" -Check >nul 2>&1
     if not errorlevel 1 goto launch
 )
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap.ps1" -SetupOnly
