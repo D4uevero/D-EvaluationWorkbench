@@ -990,7 +990,7 @@ def test_catalog_shortcuts_edit_and_recycle_only_the_current_annotation(tmp_path
         assert read_json(sidecar)["shapes"][0]["label"] == "banmian;updated"
         assert not (images / "board-a.json").exists()
         assert "异常项：0" in page.details.toPlainText()
-        assert label_prompts == [("修改标签", "banmian;a"), ("新增矩形", "")]
+        assert label_prompts == [("修改标签", "banmian;a"), ("新增矩形", "banmian;updated")]
     finally:
         window.close()
 
@@ -1014,6 +1014,128 @@ def test_catalog_annotation_label_dialog_matches_substrings_and_accepts_new_labe
         assert not confirm.isEnabled()
         combo.setEditText("banmian;new")
         assert confirm.isEnabled() and combo.findText("banmian;new") == -1
+    finally:
+        dialog.close()
+
+
+def test_catalog_annotation_label_defaults_to_last_successful_label_per_dataset(tmp_path, qt_app, monkeypatch):
+    from pathlib import Path
+
+    from PySide6.QtCore import QSignalBlocker
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from pcb_evaluation import catalog_page
+    from pcb_evaluation.dataset_catalog import Dataset, scan_labelme
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    datasets = [Dataset.from_paths(tmp_path / name) for name in ("first", "second")]
+    for dataset in datasets:
+        source = Path(dataset.root)
+        source.mkdir()
+        Image.new("RGB", (32, 32)).save(source / "board.png")
+
+    responses = [
+        ("", "hanmian;yanghua", True),
+        ("hanmian;yanghua", None, True),
+        ("hanmian;yanghua", "cancelled", False),
+        ("hanmian;yanghua", "failed-to-save", True),
+        ("hanmian;yanghua", "banmian;yiwu", True),
+        ("", "second-dataset", True),
+        ("banmian;yiwu", None, False),
+    ]
+
+    def choose(dialog):
+        initial, replacement, accepted = responses.pop(0)
+        assert dialog.combo.currentText() == initial
+        assert dialog.combo.lineEdit().selectedText() == initial
+        if replacement is not None:
+            dialog.combo.setEditText(replacement)
+        return QDialog.DialogCode.Accepted if accepted else QDialog.DialogCode.Rejected
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("could not write annotation")
+
+    monkeypatch.setattr(catalog_page.AnnotationLabelDialog, "exec", choose)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: None)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = window.catalog_page
+        window.catalog.add(*datasets)
+
+        def open_dataset(dataset):
+            with QSignalBlocker(page.picker):
+                page.picker.select(dataset)
+            page.scanned(scan_labelme(dataset))
+
+        points = [[3, 4], [12, 14]]
+        open_dataset(datasets[0])
+        page.add_rectangle(points)
+        page.add_rectangle(points)
+        assert [shape["label"] for shape in page.document["shapes"]] == ["hanmian;yanghua"] * 2
+        page.canvas._set_selection((0, 1))
+        page.rename_shape()
+        with monkeypatch.context() as failure:
+            failure.setattr(catalog_page, "write_json", fail_write)
+            page.rename_shape()
+        page.rename_shape()
+        assert [shape["label"] for shape in page.document["shapes"]] == ["banmian;yiwu"] * 2
+
+        open_dataset(datasets[1])
+        page.add_rectangle(points)
+        assert page.document["shapes"][0]["label"] == "second-dataset"
+        open_dataset(datasets[0])
+        page.add_rectangle(points)
+        assert not responses and len(page.document["shapes"]) == 2
+    finally:
+        window.close()
+
+
+def test_catalog_annotation_label_dialog_tab_completes_unique_matches_without_saving(qt_app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from pcb_evaluation.catalog_page import AnnotationLabelDialog
+
+    dialog = AnnotationLabelDialog(None, "新增矩形", "标签名称", ["hanmian;yanghua", "hanmian;weld"])
+    try:
+        dialog.show()
+        qt_app.processEvents()
+        combo = dialog.combo
+        editor = combo.lineEdit()
+        completer = combo.completer()
+
+        combo.setEditText("HANMIAN;yang")
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        assert combo.currentText() == "hanmian;yanghua"
+        assert combo.currentIndex() == combo.findText("hanmian;yanghua")
+        assert dialog.isVisible()
+
+        combo.setEditText("hanmian;yangh")
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        assert combo.currentText() == "hanmian;yanghua"
+
+        combo.setEditText("hanmian;we")
+        completer.setCompletionPrefix(combo.currentText())
+        completer.complete()
+        popup = completer.popup()
+        assert popup.isVisible()
+        QTest.keyClick(popup, Qt.Key.Key_Tab)
+        assert combo.currentText() == "hanmian;weld"
+        assert dialog.isVisible() and not popup.isVisible()
+
+        combo.setEditText("hanmian")
+        completer.setCompletionPrefix(combo.currentText())
+        completer.complete()
+        popup.setCurrentIndex(completer.completionModel().index(0, 0))
+        QTest.keyClick(popup, Qt.Key.Key_Tab)
+        assert combo.currentText() == "hanmian"
+        assert dialog.isVisible() and not popup.isVisible()
+
+        combo.setFocus()
+        combo.setEditText("hanmian;new")
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        assert combo.currentText() == "hanmian;new"
+        assert dialog.isVisible()
     finally:
         dialog.close()
 

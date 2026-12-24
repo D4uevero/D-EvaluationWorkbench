@@ -4,7 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QSignalBlocker, QStringListModel, Qt
+from PySide6.QtCore import QEvent, QSignalBlocker, QStringListModel, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
@@ -80,11 +80,14 @@ class AnnotationLabelDialog(QDialog):
         self.combo.setEditText(default)
         editor = self.combo.lineEdit()
         editor.setPlaceholderText("搜索已有标签或输入新标签")
+        editor.setToolTip("只有一个匹配标签时，按 Tab 补全。")
         completer = self.combo.completer()
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         completer.popup().setObjectName("comboCompletions")
+        for widget in (self.combo, editor, completer.popup()):
+            widget.installEventFilter(self)
 
         caption = label(prompt, "fieldLabel")
         caption.setBuddy(self.combo)
@@ -100,6 +103,33 @@ class AnnotationLabelDialog(QDialog):
         editor.setFocus()
         editor.selectAll()
 
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Tab
+                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
+            completer = self.combo.completer()
+            popup = completer.popup()
+            popup_open = popup.isVisible()
+            # The combo box may preview the highlighted suggestion in the editor.
+            typed = completer.completionPrefix() if popup_open else self.combo.currentText()
+            if typed.strip():
+                completer.setCompletionPrefix(typed.strip())
+                if completer.completionCount() == 1:
+                    match = completer.completionModel().index(0, 0).data()
+                    if match != typed:
+                        popup.hide()
+                        self.combo.setCurrentIndex(self.combo.findText(match))
+                        self.combo.setEditText(match)
+                        self.combo.setFocus()
+                        self.combo.lineEdit().end(False)
+                        return True
+            if popup_open:
+                popup.hide()
+                self.combo.setEditText(typed)
+                if watched is popup:
+                    self.focusNextChild()
+                    return True
+        return super().eventFilter(watched, event)
+
 
 class CatalogPage:
     def __init__(self, layout, controller, tasks, handoff, *, import_project=None):
@@ -108,6 +138,7 @@ class CatalogPage:
         self.handoff = handoff
         self.scan = None
         self.scan_key = None
+        self.last_annotation_labels = {}
         self.visible = []
         self.document = None
         self.revision = None
@@ -662,7 +693,7 @@ class CatalogPage:
         self.preprocess.setEnabled(self.scan is not None)
         self.statistics.setEnabled(self.scan is not None and (self.review_key is None or self.review_complete))
 
-    def save(self, document, *, advance_review=False, clear_selection=False):
+    def save(self, document, *, advance_review=False, clear_selection=False, assigned_label=None):
         if self.annotation is None or self.current.ambiguous:
             return
         try:
@@ -671,6 +702,8 @@ class CatalogPage:
         except (OSError, ValueError) as error:
             QMessageBox.warning(self.panel, "标注保存失败", str(error))
             return
+        if assigned_label is not None and self.scan_key is not None:
+            self.last_annotation_labels[self.scan_key] = assigned_label
         self.current.annotation = self.annotation.relative_to(self.scan.root).as_posix()
         self.current.shapes = document["shapes"]
         self.current.pending_review = bool(document.get("pcb_preannotation_pending"))
@@ -703,6 +736,7 @@ class CatalogPage:
     def choose_annotation_label(self, title, prompt, default=""):
         labels = [value for row in range(self.category.count())
                   if isinstance(value := self.category.itemData(row), str)]
+        default = self.last_annotation_labels.get(self.scan_key, default)
         dialog = AnnotationLabelDialog(self.panel, title, prompt, labels, default)
         return dialog.combo.currentText().strip() if dialog.exec() == QDialog.DialogCode.Accepted else ""
 
@@ -720,7 +754,7 @@ class CatalogPage:
         document = deepcopy(self.document)
         for row in indices:
             document["shapes"][row]["label"] = name
-        self.save(document)
+        self.save(document, assigned_label=name)
 
     def show_shape_actions(self, indices, position):
         if not self.rename.isEnabled():
@@ -751,7 +785,7 @@ class CatalogPage:
             )
             document["shapes"].append({"shape_type": "rectangle", "label": name, "points": points,
                                        "flags": {}, "group_id": None})
-            self.save(document)
+            self.save(document, assigned_label=name)
 
     def move_rectangle(self, index, points):
         if self.document is not None:
