@@ -173,29 +173,33 @@ def load_yolo_config(path):
     return config
 
 
-def configured_splits(root, base, config):
+def configured_splits(root, base, config, *, allow_multiple=False):
     splits = []
     for split in DATASET_SPLITS:
         value = config.get(split)
         if value in (None, ""):
             continue
-        if not isinstance(value, str):
-            raise ValueError(f"YOLO 配置的 {split} 应指向一个图片目录。")
-        folder = Path(os.path.abspath(base / value))
-        if not folder.is_relative_to(root):
-            raise ValueError(f"YOLO 图片目录超出所选范围：{folder}")
-        ensure_direct_path(folder)
-        if not folder.is_dir():
-            raise ValueError(f"找不到 YOLO 图片目录：{folder}")
-        relative = folder.relative_to(root)
-        image_parts = [i for i, part in enumerate(relative.parts)
-                       if part.casefold() == "images" or part.casefold().startswith("images_")]
-        if not image_parts:
-            raise ValueError(f"YOLO 图片目录应包含 images 或 images_ 子目录：{folder}")
-        index = next((i for i in reversed(image_parts) if relative.parts[i].casefold() == "images"), image_parts[-1])
-        parts = list(relative.parts)
-        parts[index] = "labels" + parts[index][len("images"):]
-        splits.append(YoloSplit(split, relative, Path(*parts)))
+        directories = value if allow_multiple and isinstance(value, list) else [value]
+        if any(not isinstance(item, str) or not item.strip() for item in directories):
+            expected = "图片目录或目录列表" if allow_multiple else "一个图片目录"
+            raise ValueError(f"YOLO 配置的 {split} 应指向{expected}。")
+        for directory in directories:
+            folder = Path(os.path.abspath(base / directory))
+            if not folder.is_relative_to(root):
+                raise ValueError(f"YOLO 图片目录超出所选范围：{folder}")
+            ensure_direct_path(folder)
+            if not folder.is_dir():
+                raise ValueError(f"找不到 YOLO 图片目录：{folder}")
+            relative = folder.relative_to(root)
+            image_parts = [i for i, part in enumerate(relative.parts)
+                           if part.casefold() == "images" or part.casefold().startswith("images_")]
+            if not image_parts:
+                raise ValueError(f"YOLO 图片目录应包含 images 或 images_ 子目录：{folder}")
+            index = next((i for i in reversed(image_parts) if relative.parts[i].casefold() == "images"),
+                         image_parts[-1])
+            parts = list(relative.parts)
+            parts[index] = "labels" + parts[index][len("images"):]
+            splits.append(YoloSplit(split, relative, Path(*parts)))
     for index, split in enumerate(splits):
         for other in splits[:index]:
             for first, second in ((split.images, other.images), (split.labels, other.labels)):

@@ -84,7 +84,7 @@ def ensure_direct_path(path):
         raise ValueError(f"目录指向其他位置：{path}")
 
 
-def labels_by_stem(folder):
+def labels_by_stem(folder, suffixes):
     ensure_direct_path(folder)
     result = defaultdict(list)
     try:
@@ -92,7 +92,7 @@ def labels_by_stem(folder):
     except FileNotFoundError:
         return result
     for path in paths:
-        if path.suffix.lower() in LABEL_SUFFIXES:
+        if path.suffix.lower() in suffixes:
             result[path.stem.casefold()].append(path)
     return result
 
@@ -120,7 +120,7 @@ def image_directories(root, cancel=None, excluded=None):
         yield folder, names
 
 
-def index_images(images, labels, cancel, progress):
+def index_images(images, labels, cancel, progress, label_suffixes):
     candidates = []
     total = excluded = 0
 
@@ -140,7 +140,7 @@ def index_images(images, labels, cancel, progress):
             continue
         if progress is not None:
             progress(total, None)
-        sidecars = labels_by_stem(labels / relative) if labels is not None else {}
+        sidecars = labels_by_stem(labels / relative, label_suffixes) if labels is not None else {}
         for stem, filenames in group.items():
             check_cancelled(cancel)
             matching = tuple(sidecars.get(stem, ()))
@@ -168,7 +168,8 @@ def inspect_images(images, labels, cancel, batch):
     return samples, len(batch), excluded
 
 
-def scan_ok_samples(image_directory, label_directory, cancel=None, *, workers=1, progress=None):
+def scan_ok_samples(image_directory, label_directory, cancel=None, *, workers=1, progress=None,
+                    label_suffixes=LABEL_SUFFIXES):
     if not 1 <= workers <= MAX_SCAN_WORKERS:
         raise ValueError(f"扫描线程数必须在 1 到 {MAX_SCAN_WORKERS} 之间。")
     images = selected_directory(image_directory)
@@ -176,7 +177,7 @@ def scan_ok_samples(image_directory, label_directory, cancel=None, *, workers=1,
     check_cancelled(cancel)
     if progress is not None:
         progress(0, None)
-    candidates, total, excluded = index_images(images, labels, cancel, progress)
+    candidates, total, excluded = index_images(images, labels, cancel, progress, label_suffixes)
     checked = excluded
     if progress is not None:
         progress(checked, total)

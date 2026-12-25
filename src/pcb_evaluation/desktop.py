@@ -26,6 +26,7 @@ from .inference_page import InferencePage
 from .manual_confirmation_page import ManualConfirmationPage
 from .manual_review import calculate_manual_report, export_review_annotations
 from .ok_crop_page import OkCropPage
+from .ok_distribution_page import OkDistributionPage
 from .ok_samples_page import OkSamplesPage
 from .ok_split_page import OkSplitPage
 from .paths import configure_runtime, default_run_dir
@@ -157,11 +158,14 @@ class EvaluationWindow(QMainWindow):
         self.ok_split_page = OkSplitPage(QVBoxLayout(split_tab), tasks=self.tasks)
         crop_tab = QWidget()
         self.ok_crop_page = OkCropPage(QVBoxLayout(crop_tab), tasks=self.tasks)
+        distribution_tab = QWidget()
+        self.ok_distribution_page = OkDistributionPage(QVBoxLayout(distribution_tab), tasks=self.tasks)
         self.ok_tabs.addTab(collect_tab, "收集 OK 样本")
         self.ok_tabs.addTab(reject_tab, "剔除非 OK")
         self.ok_dataset_index = self.ok_tabs.addTab(dataset_tab, "从数据集筛选")
         self.ok_tabs.addTab(split_tab, "比例导出")
         self.ok_crop_index = self.ok_tabs.addTab(crop_tab, "裁剪2*3")
+        self.ok_tabs.addTab(distribution_tab, "OK 分布")
         ok_layout.addWidget(self.ok_tabs, 1)
         self.ok_samples_index = self.supplemental_tabs.addTab(ok_samples, "OK 样本")
         supplemental, supplemental_layout = self.page("原图与裁片")
@@ -1078,6 +1082,7 @@ class EvaluationWindow(QMainWindow):
         self.sample_search_page.close()
         self.ok_split_page.close()
         self.ok_crop_page.close()
+        self.ok_distribution_page.close()
         self.training_split_page.close()
         self.supplemental_page.close()
         self.ok_collection_page.close()

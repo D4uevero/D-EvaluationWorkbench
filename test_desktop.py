@@ -24,6 +24,54 @@ def qt_app(tmp_path, monkeypatch):
     return QApplication.instance() or QApplication([])
 
 
+def test_ok_distribution_summarizes_yolo_directories_and_configured_virtual_sources(tmp_path, qt_app):
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    dataset = tmp_path / "dataset"
+    for relative in ("train/board_r1c2.jpg", "train/board_r1c2_a2_2.jpg", "train/defect.jpg", "val/board.jpg",
+                     "virtual/train/ok_a1.jpg", "virtual/train/defect.jpg"):
+        image = dataset / "images" / relative
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.touch()
+    for relative, content in (("train/board_r1c2_a2_2.txt", " \n"), ("train/defect.txt", "0 0.5 0.5 0.1 0.1\n"),
+                              ("train/board_r1c2.json", '{"shapes":[{"label":"ignored"}]}'),
+                              ("virtual/train/defect.txt", "0 0.5 0.5 0.1 0.1\n")):
+        annotation = dataset / "labels" / relative
+        annotation.parent.mkdir(parents=True, exist_ok=True)
+        annotation.write_text(content, encoding="utf-8-sig")
+    config = dataset / "data.yaml"
+    config.write_text("train: [images/train, images/virtual/train]\nval: images/val\n", encoding="utf-8")
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = window.ok_distribution_page
+        window.navigation.button(window.supplemental_index).click()
+        tab = window.ok_tabs.indexOf(page.summary.parentWidget())
+        assert window.ok_tabs.tabText(tab) == "OK 分布"
+        window.ok_tabs.setCurrentIndex(tab)
+
+        def run_stats(source):
+            page.source.input.setText(str(source))
+            page.start_button.click()
+            page.job.pending.result(timeout=10)
+            page.job.poll()
+            return [[page.summary.item(row, col).text() for col in range(page.summary.columnCount())]
+                    for row in range(page.summary.rowCount())]
+
+        assert run_stats(dataset) == [
+            ["训练集", "3", "2", "66.67%", "1", "1", "1", "1", "0"],
+            ["验证集", "1", "1", "100.00%", "1", "0", "1", "0", "0"],
+            ["合计", "4", "3", "75.00%", "2", "1", "2", "1", "0"],
+        ]
+        assert run_stats(config) == [
+            ["训练集", "5", "3", "60.00%", "1", "2", "2", "1", "0"],
+            ["验证集", "1", "1", "100.00%", "1", "0", "1", "0", "0"],
+            ["合计", "6", "4", "66.67%", "2", "2", "3", "1", "0"],
+        ]
+    finally:
+        window.close()
+
+
 def test_auxiliary_sample_search_exports_and_confirms_recycling(tmp_path, qt_app, monkeypatch):
     from PySide6.QtWidgets import QFileDialog, QMessageBox
 
