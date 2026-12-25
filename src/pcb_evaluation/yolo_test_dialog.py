@@ -8,13 +8,14 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLineEdit, QListWidget, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QMenu, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from .evaluation_feedback import FINDINGS, test_split_feedback
 from .file_io import read_json
 from .qt_widgets import PathField, button, card, fill_table, label, percentage, table
 from .yolo_test import MAP_CONF, YoloTestSettings, run_yolo_tests, scan_test_split
+from .yolo_test_export import export_yolo_test_csv
 from .tasks import TaskExecutor
 
 
@@ -54,6 +55,12 @@ class YoloTestDialog(QDialog):
         self.view.addItem("检测评估", True)
         self.view.addItem("YOLO 原生指标", False)
         self.open_report = button("打开结果目录", self.open_result)
+        self.export_button = button("导出 CSV")
+        self.export_button.setAutoDefault(False)
+        export_menu = QMenu(self.export_button)
+        export_menu.addAction("当前评估记录…", lambda: self.export_csv())
+        export_menu.addAction("全部评估记录…", lambda: self.export_csv(all_records=True))
+        self.export_button.setMenu(export_menu)
         self.settings_toggle = button("展开评估设置", role="segmented")
         self.settings_toggle.setCheckable(True)
         self.settings_toggle.setAutoDefault(False)
@@ -61,6 +68,7 @@ class YoloTestDialog(QDialog):
         toolbar.addWidget(caption)
         toolbar.addWidget(self.history, 1)
         toolbar.addWidget(self.view)
+        toolbar.addWidget(self.export_button)
         toolbar.addWidget(self.open_report)
         toolbar.addWidget(self.settings_toggle)
         toolbar.addWidget(self.stop)
@@ -233,6 +241,7 @@ class YoloTestDialog(QDialog):
         self.remove.setEnabled(idle and bool(self.weights.selectedItems()))
         for widget in self.inputs:
             widget.setEnabled(idle)
+        self.export_button.setEnabled(idle and self.report is not None)
         self.stop.setText("停止" if not idle else "关闭")
 
     def start_scan(self):
@@ -319,6 +328,7 @@ class YoloTestDialog(QDialog):
                 self.report = read_json(Path(directory) / "comparison.json")
             except (OSError, ValueError) as error:
                 self.set_status(f"无法打开评估记录 · {error}")
+        self.export_button.setEnabled(self.pending is None and self.report is not None)
         self.render_results()
 
     def render_results(self, selected=0):
@@ -443,6 +453,32 @@ class YoloTestDialog(QDialog):
         directory = self.history.currentData()
         if directory is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+    def export_csv(self, *, all_records=False):
+        if self.report is None:
+            return
+        current = Path(self.history.currentData())
+        if all_records:
+            directories = [Path(self.history.itemData(index)) for index in range(self.history.count())]
+            name = "YOLO评估历史.csv"
+        else:
+            directories = [current]
+            name = f"YOLO评估-{current.name}.csv"
+
+        dialog = QFileDialog(self, "导出 YOLO 测试集评估")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilter("CSV 文件 (*.csv)")
+        dialog.setDefaultSuffix("csv")
+        dialog.selectFile(name)
+        if not dialog.exec():
+            return
+        path = Path(dialog.selectedFiles()[0])
+        try:
+            export_yolo_test_csv(path, directories)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.set_status(f"导出 CSV 失败 · {error}")
+        else:
+            self.set_status(f"已导出 {len(directories)} 条评估记录 · {path}")
 
     def reject(self):
         if self.pending is not None:

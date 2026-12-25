@@ -1,10 +1,11 @@
+import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from pcb_evaluation.evaluation import read_json
+from pcb_evaluation.file_io import read_json, write_json
 from pcb_evaluation.yolo_test import YoloTestSettings, run_yolo_tests, scan_test_split
 
 
@@ -103,3 +104,57 @@ class YoloTestEvaluationTests(unittest.TestCase):
         labels.parent.rename(self.root / "labels_1216_增强5")
         with self.assertRaisesRegex(ValueError, "标签目录.*labels_1216_增强4"):
             scan_test_split(self.config)
+
+
+def test_export_menu_saves_current_record_or_all_history(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    from pcb_evaluation.yolo_test_dialog import YoloTestDialog
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    history = tmp_path / "history"
+    destination = tmp_path / "评估结果.csv"
+    monkeypatch.setattr(QFileDialog, "exec", lambda _: True)
+    monkeypatch.setattr(QFileDialog, "selectedFiles", lambda _: [str(destination)])
+
+    report = {
+        "created_at": "2026-12-23T11:35:19", "data": "测试集/data.yaml", "images": "测试集/images/test",
+        "total": 2, "ok": 1, "missing_labels": 1, "names": ["板面"], "counts": {"0": 1},
+        "status": "completed", "settings": {"imgsz": 640, "batch": 8, "iou": 0.7, "ok_conf": 0.25, "device": "cpu"},
+    }
+    native = {"precision": 0.8, "recall": 0.9, "map50": 0.95, "map": 0.7}
+    legacy = {"weights": "legacy.pt", "metrics": native, "classes": {"0": native}, "inference_ms": 2.5,
+              "ok_false_alarm_count": 0, "ok_false_alarm_rate": 0.0}
+    detection = {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}
+    recent = {**legacy, "weights": "recent.pt", "detection": {"total": detection, "classes": [detection]}}
+    write_json(history / "older" / "comparison.json", {**report, "results": [legacy]})
+    write_json(history / "recent" / "comparison.json", {
+        **report, "results": [recent, {"weights": "failed.pt", "error": "无法打开权重"}],
+    })
+
+    dialog = YoloTestDialog(None, history)
+    try:
+        dialog.history.setCurrentIndex(dialog.history.findData(str(history / "recent")))
+        current_action, all_action = dialog.export_button.menu().actions()
+        current_action.trigger()
+        assert destination.read_bytes().startswith(b"\xef\xbb\xbf")
+        with destination.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert [row["权重路径"] for row in rows] == ["recent.pt", "recent.pt", "failed.pt"]
+        assert rows[0]["正确检出"] == "1"
+        assert rows[0]["OK 图误报率"] == "0.000000%"
+        assert (rows[1]["类别"], rows[1]["mAP50"]) == ("板面", "95.000000%")
+        assert (rows[2]["错误信息"], rows[2]["正确检出"]) == ("无法打开权重", "")
+
+        all_action.trigger()
+        with destination.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 5
+        legacy_row = next(row for row in rows if row["权重路径"] == "legacy.pt" and row["统计范围"] == "总体")
+        assert (legacy_row["检测 F1"], legacy_row["mAP50"], legacy_row["测试集 YAML"]) == (
+            "", "95.000000%", "测试集/data.yaml",
+        )
+    finally:
+        dialog.close()
+        app.processEvents()

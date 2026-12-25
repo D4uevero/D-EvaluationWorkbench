@@ -7,10 +7,10 @@ import json
 from os.path import normpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from random import Random
-from tempfile import NamedTemporaryFile
 
 from .dataset_stats import scan_dataset
 from .dataset_splits import DATASET_SPLITS, DEFAULT_SPLIT_RATIOS, split_counts
+from .file_io import write_csv
 from .tasks import check_cancelled
 
 
@@ -150,33 +150,18 @@ def train_only_labels(by_label):
 
 
 def save_train_only_report(path, rows):
-    _write_csv(path, ("完整标签", "训练集原图数", "验证集原图数", "测试集原图数", "排除原图数"),
-               ((label, *(counts[split] for split in ASSIGNMENTS)) for label, counts in rows))
+    write_csv(path, ("完整标签", "训练集原图数", "验证集原图数", "测试集原图数", "排除原图数"),
+              ((label, *(counts[split] for split in ASSIGNMENTS)) for label, counts in rows))
 
 
 def save_manifest(path, source, entries):
     entries = tuple(entries)
     fields = (*CSV_FIELDS, "origin") if any(entry.origin for entry in entries) else CSV_FIELDS
-    _write_csv(path, fields, ((entry.split, f"./{entry.image}",
-                              entry.annotation if entry.annotation == OK_WITHOUT_JSON else f"./{entry.annotation}",
-                              json.dumps(entry.labels, ensure_ascii=False), str(entry.source or source),
-                              *((entry.origin or "",) if "origin" in fields else ()))
-                             for entry in entries))
-
-
-def _write_csv(path, header, rows):
-    path = Path(path)
-    temporary = None
-    try:
-        with NamedTemporaryFile("w", encoding="utf-8-sig", newline="", dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            writer = csv.writer(stream)
-            writer.writerow(header)
-            writer.writerows(rows)
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_csv(path, fields, ((entry.split, f"./{entry.image}",
+                             entry.annotation if entry.annotation == OK_WITHOUT_JSON else f"./{entry.annotation}",
+                             json.dumps(entry.labels, ensure_ascii=False), str(entry.source or source),
+                             *((entry.origin or "",) if "origin" in fields else ()))
+                            for entry in entries))
 
 
 def relative_name(value):

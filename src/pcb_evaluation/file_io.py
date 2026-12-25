@@ -1,5 +1,6 @@
-"""Read project files and publish JSON atomically."""
+"""Read project files and publish JSON and CSV atomically."""
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,21 @@ def write_json(path, data, *, overwrite=True):
             temporary.rename(path)
         else:
             os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_csv(path, header, rows):
+    path = Path(path)
+    temporary = None
+    try:
+        with NamedTemporaryFile("w", encoding="utf-8-sig", newline="", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            writer = csv.writer(stream)
+            writer.writerow(header)
+            writer.writerows(rows)
+        temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
