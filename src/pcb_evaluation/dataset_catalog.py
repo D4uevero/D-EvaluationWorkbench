@@ -5,8 +5,9 @@ from dataclasses import asdict, dataclass, field
 import math
 import os
 from pathlib import Path
+from stat import S_ISREG
 
-from .file_io import read_json, write_json
+from .file_io import is_link, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .progress import data_worker_map, measured
 from .tasks import check_cancelled
@@ -98,6 +99,13 @@ class DatasetScan:
     issues: list[dict]
 
 
+@dataclass
+class LabelMeMembers:
+    images: list[Path]
+    annotations: list[Path]
+    resolve_images_from: set[Path]
+
+
 def shape_points(shape):
     if not isinstance(shape, dict):
         return []
@@ -145,7 +153,7 @@ def result_origins(root, cancel):
     return origins
 
 
-def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_references=None):
+def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_references=None, members=None):
     """Pair images with LabelMe annotations using relative stems and imagePath."""
     if not directory:
         raise ValueError("请选择数据目录。")
@@ -175,15 +183,24 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
                          and not (Path(parent) / name).is_symlink())
         return paths
 
-    images = collect(image_root, IMAGE_SUFFIXES)
-    annotations = collect(annotation_root, {".json"})
-    origins = result_origins(root, cancel)
-    samples = {path: Sample(path.relative_to(root).as_posix(), origin=origins.get(path)) for path in images}
+    if members is None:
+        images = collect(image_root, IMAGE_SUFFIXES)
+        annotations = collect(annotation_root, {".json"})
+        origins = result_origins(root, cancel)
+    else:
+        images, annotations = members.images, members.annotations
+        origins = {}
+    samples = {}
     by_stem = defaultdict(list)
     by_path = defaultdict(list)
-    for path in images:
+
+    def add_image(path):
+        samples[path] = Sample(path.relative_to(root).as_posix(), origin=origins.get(path))
         by_stem[path.relative_to(image_root).with_suffix("").as_posix().casefold()].append(path)
         by_path[str(path).casefold()].append(path)
+
+    for path in images:
+        add_image(path)
     associated = set()
     annotation_matches = defaultdict(list)
     count = 0
@@ -225,9 +242,20 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
             if isinstance(declared, str) and declared:
                 target = Path(declared.replace("\\", "/"))
                 for candidate in (path.parent / target, image_root / target):
-                    key = str(Path(os.path.abspath(candidate))).casefold()
+                    candidate = Path(os.path.abspath(candidate))
+                    key = str(candidate).casefold()
                     if image_references is not None:
                         image_references.add(key)
+                    if (members is not None and path in members.resolve_images_from and key not in by_path
+                            and candidate.parent == path.parent
+                            and candidate.suffix.lower() in IMAGE_SUFFIXES):
+                        try:
+                            metadata = candidate.lstat()
+                        except OSError:
+                            pass
+                        else:
+                            if S_ISREG(metadata.st_mode) and not is_link(metadata):
+                                add_image(candidate)
                     resolved.update(by_path.get(key, ()))
             if resolved:
                 match_method = "按 imagePath 路径配对"
@@ -263,7 +291,7 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
             if isinstance(origin, str) and Path(origin).is_absolute():
                 sample.origin = origin
 
-    for image in measured(images, progress, offset=len(annotations), total=total):
+    for image in measured(samples, progress, offset=len(annotations), total=len(samples) + len(annotations)):
         check_cancelled(cancel)
         sample = samples[image]
         if image not in associated:

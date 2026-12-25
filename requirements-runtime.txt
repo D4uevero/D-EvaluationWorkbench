@@ -6,4 +6,5 @@ Pillow==12.3.0
 numpy==2.2.6; python_version < "3.11"
 numpy==2.5.5; python_version >= "3.11"
 pypinyin==0.55.0
+PyYAML==6.0.3
 ultralytics==8.4.216

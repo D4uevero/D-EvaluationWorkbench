@@ -24,6 +24,286 @@ def qt_app(tmp_path, monkeypatch):
     return QApplication.instance() or QApplication([])
 
 
+def test_auxiliary_sample_search_exports_and_confirms_recycling(tmp_path, qt_app, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from pcb_evaluation import sample_search
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source = tmp_path / "labelme"
+    source.mkdir()
+    image = source / "board.png"
+    annotation = source / "board.json"
+    Image.new("RGB", (12, 8)).save(image)
+    write_json(annotation, {"imagePath": image.name, "shapes": []})
+    recycled = tmp_path / "recycled"
+    recycled.mkdir()
+    monkeypatch.setattr(sample_search, "recycle_file", lambda path: path.rename(recycled / path.name))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(tmp_path))
+    answers = iter((QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(QMessageBox, "exec", lambda dialog: next(answers))
+
+    def wait_for_task(page):
+        while page.job.pending is not None:
+            page.job.pending.result(timeout=5)
+            page.job.poll()
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.navigation.button(window.auxiliary_index).click()
+        assert window.stack.currentIndex() == window.auxiliary_index
+        assert window.auxiliary_tabs.tabText(0) == "样本查找"
+        page = window.sample_search_page
+        assert not page.augment.isChecked()
+        page.source.input.setText(str(source))
+        page.names.setPlainText("board.png\nnot-found")
+        page.search_button.click()
+        wait_for_task(page)
+        assert page.results.rowCount() == 1
+        assert "图片与 JSON 同目录" in page.job.status.text()
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+        assert not page.preview.image.isNull()
+        assert '"imagePath": "board.png"' in page.annotation_text.toPlainText()
+
+        page.select_all.click()
+        page.export_button.click()
+        wait_for_task(page)
+        output, = tmp_path.glob("样本查找-*")
+        assert (output / image.name).exists()
+        assert (output / annotation.name).exists()
+        page.recycle_button.click()
+        assert image.exists() and annotation.exists()
+        page.recycle_button.click()
+        wait_for_task(page)
+        assert (recycled / image.name).exists()
+        assert (recycled / annotation.name).exists()
+        assert page.results.rowCount() == 0
+    finally:
+        window.close()
+
+
+def test_auxiliary_sample_preview_switches_yolo_annotation_with_image(tmp_path, qt_app):
+    from PySide6.QtCore import Qt
+
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    images = tmp_path / "images" / "train"
+    labels = tmp_path / "labels" / "train"
+    images.mkdir(parents=True)
+    labels.mkdir(parents=True)
+    for file, text in (("a", "0 0.5 0.5 0.4 0.2"), ("b", "1 0.2 0.2 0.1 0.1")):
+        Image.new("RGB", (10, 8)).save(images / f"{file}.png")
+        (labels / f"{file}.txt").write_text(text, encoding="utf-8")
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        page = window.sample_search_page
+        window.navigation.button(window.auxiliary_index).click()
+        page.source.input.setText(str(tmp_path))
+        page.names.setPlainText("a\nb")
+        page.search_button.click()
+        page.job.pending.result(timeout=5)
+        page.job.poll()
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+        assert page.annotation_text.toPlainText() == "0 0.5 0.5 0.4 0.2"
+        assert not page.selection()
+        page.results.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        assert page.select_all.checkState() == Qt.CheckState.PartiallyChecked
+        page.results.setCurrentCell(1, 2)
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+        assert page.annotation_text.toPlainText() == "1 0.2 0.2 0.1 0.1"
+        assert not page.preview.image.isNull()
+        assert [sample.path.name for sample in page.selection()] == ["a.png"]
+        page.select_all.click()
+        assert page.select_all.checkState() == Qt.CheckState.Checked
+        assert [sample.path.name for sample in page.selection()] == ["a.png", "b.png"]
+        page.select_all.click()
+        assert page.select_all.checkState() == Qt.CheckState.Unchecked
+        assert not page.selection()
+    finally:
+        window.close()
+
+
+def test_auxiliary_sample_drop_appends_multiple_names_and_queries(tmp_path, qt_app):
+    from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QApplication
+
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source = tmp_path / "labelme"
+    source.mkdir()
+    for name in ("board 1", "板 2", "board_3"):
+        Image.new("RGB", (12, 8)).save(source / f"{name}.png")
+        write_json(source / f"{name}.json", {"shapes": []})
+    elsewhere = tmp_path / "drag-source"
+    elsewhere.mkdir()
+    for name in ("板 2.png", "board_3.png", "ignore.pdf"):
+        (elsewhere / name).touch()
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.navigation.button(window.auxiliary_index).click()
+        page = window.sample_search_page
+        page.source.input.setText(str(source))
+        page.names.setPlainText("board 1.png")
+        cursor = page.names.textCursor()
+        cursor.setPosition(3)
+        page.names.setTextCursor(cursor)
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(elsewhere / name))
+                      for name in ("板 2.png", "board_3.png", "板 2.png", "ignore.pdf")])
+        actions = Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+        point = QPoint(16, 8)
+        enter = QDragEnterEvent(point, actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(page.names.viewport(), enter)
+        assert enter.isAccepted()
+        drop = QDropEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(page.names.viewport(), drop)
+        assert drop.isAccepted()
+        assert drop.dropAction() == Qt.DropAction.CopyAction
+        assert page.names.toPlainText().splitlines() == ["board 1.png", "板 2.png", "board_3.png"]
+        assert page.job.pending is not None
+        page.job.pending.result(timeout=5)
+        page.job.poll()
+        assert page.results.rowCount() == 3
+        assert all((elsewhere / name).is_file() for name in ("板 2.png", "board_3.png"))
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+        page.names.clear()
+        page.names.insertFromMimeData(mime)
+        assert page.names.toPlainText().splitlines() == ["板 2.png", "board_3.png"]
+        assert page.job.pending is None
+    finally:
+        window.close()
+
+
+def test_auxiliary_sample_search_removes_query_lines_and_clears_results(tmp_path, qt_app):
+    from PySide6.QtGui import QTextCursor
+
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source = tmp_path / "labelme"
+    source.mkdir()
+    names = ("a.png", "b.png", "c.png", "d.png")
+    for name in names:
+        Image.new("RGB", (5, 5)).save(source / name)
+
+    def finish_search(page):
+        page.job.pending.result(timeout=5)
+        page.job.poll()
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.navigation.button(window.auxiliary_index).click()
+        page = window.sample_search_page
+        page.source.input.setText(str(source))
+        page.names.setPlainText("\n".join(names))
+        page.search_button.click()
+        finish_search(page)
+        assert len(page.result.matches) == 4
+
+        cursor = page.names.textCursor()
+        cursor.setPosition(len("a.png\n"))
+        cursor.setPosition(len("a.png\nb.png\nc.png\n"), QTextCursor.MoveMode.KeepAnchor)
+        page.names.setTextCursor(cursor)
+        page.remove_names_button.click()
+        finish_search(page)
+        assert page.names.toPlainText() == "a.png\nd.png"
+        assert [sample.path.name for sample in page.result.matches] == ["a.png", "d.png"]
+
+        page.names.moveCursor(QTextCursor.MoveOperation.End)
+        page.remove_names_button.click()
+        finish_search(page)
+        assert page.names.toPlainText() == "a.png"
+        assert page.results.rowCount() == 1
+        page.select_all.click()
+        assert page.selection()
+
+        page.clear_names_button.click()
+        assert page.names.toPlainText() == ""
+        assert page.result is None
+        assert page.results.rowCount() == 0
+        assert not page.selection()
+        assert page.source.input.text() == str(source)
+        assert all((source / name).is_file() for name in names)
+    finally:
+        window.close()
+
+
+def test_auxiliary_sample_cursor_and_remove_work_during_search(tmp_path, qt_app, monkeypatch):
+    from concurrent.futures import CancelledError
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtTest import QTest
+
+    from pcb_evaluation import sample_search_page
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    names = ("a.png", "b.png", "c.png")
+    for name in names:
+        Image.new("RGB", (5, 5)).save(tmp_path / name)
+    initial = "\n".join(names)
+    release = Event()
+    original_find = sample_search_page.find_samples
+
+    def slow_first_search(request, cancel=None, *, progress=None):
+        if request.names == initial:
+            assert release.wait(5)
+        return original_find(request, cancel, progress=progress)
+
+    monkeypatch.setattr(sample_search_page, "find_samples", slow_first_search)
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    page = window.sample_search_page
+    try:
+        window.navigation.button(window.auxiliary_index).click()
+        window.show()
+        qt_app.processEvents()
+        page.source.input.setText(str(tmp_path))
+        page.names.setPlainText(initial)
+        page.names.moveCursor(QTextCursor.MoveOperation.End)
+        page.search_button.click()
+        assert page.job.pending is not None
+        assert page.names.isEnabled()
+
+        first = QTextCursor(page.names.document().firstBlock())
+        QTest.mouseClick(page.names.viewport(), Qt.MouseButton.LeftButton, pos=page.names.cursorRect(first).center())
+        assert page.names.textCursor().blockNumber() == 0
+        QTest.keyClick(page.names, Qt.Key.Key_Down)
+        assert page.names.textCursor().blockNumber() == 1
+        assert not page.job.cancel.is_set()
+        QTest.mouseClick(page.remove_names_button, Qt.MouseButton.LeftButton)
+        assert page.names.toPlainText() == "a.png\nc.png"
+        assert page.job.cancel.is_set()
+        release.set()
+
+        while page.job.pending is not None:
+            try:
+                page.job.pending.result(timeout=5)
+            except CancelledError:
+                pass
+            page.job.poll()
+        assert [sample.path.name for sample in page.result.matches] == ["a.png", "c.png"]
+        assert page.names.hasFocus()
+        if page.preview_future is not None:
+            page.preview_future.result(timeout=5)
+            page.finish_preview()
+    finally:
+        release.set()
+        window.close()
+
+
 def test_catalog_imports_an_existing_project_dataset_once(tmp_path, qt_app, monkeypatch):
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QComboBox, QDialog, QPushButton

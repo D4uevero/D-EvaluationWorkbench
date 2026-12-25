@@ -36,6 +36,7 @@ from .qt_widgets import (
     ALIGN, PathField, WorkProgress, button, card, fill_table, inference_caption, label, metric_tile,
     show_skipped_manifests, table,
 )
+from .sample_search_page import SampleSearchPage
 from .store import Runs
 from .supplemental_data_page import SupplementalDataPage
 from .tasks import TaskExecutor
@@ -170,6 +171,11 @@ class EvaluationWindow(QMainWindow):
         self.feedback_index = self.supplemental_tabs.addTab(feedback, "评估样本回流")
         self.ok_tabs.currentChanged.connect(self.activate_ok_tab)
         self.supplemental_tabs.currentChanged.connect(self.activate_supplemental_tab)
+
+        self.auxiliary_index, self.auxiliary_tabs = self.group()
+        samples, sample_layout = self.page()
+        self.sample_search_page = SampleSearchPage(sample_layout, self.tasks, self.sample_files_recycled)
+        self.auxiliary_tabs.addTab(samples, "样本查找")
         self.stack.currentChanged.connect(self.page_changed)
 
         self.timer = QTimer(self)
@@ -203,7 +209,7 @@ class EvaluationWindow(QMainWindow):
         layout.addLayout(brand)
         layout.addSpacing(23)
         self.navigation = QButtonGroup(self)
-        for index, title in enumerate(("数据管理", "数据预处理", "统计与划分", "模型评估", "补充数据")):
+        for index, title in enumerate(("数据管理", "数据预处理", "统计与划分", "模型评估", "补充数据", "辅助功能")):
             item = button(title, lambda checked=False, i=index: self.open_group(i), "nav")
             item.setCheckable(True)
             self.navigation.addButton(item, index)
@@ -645,6 +651,12 @@ class EvaluationWindow(QMainWindow):
         self.ok_collection_page.remove_deleted_images(deleted)
         self.manual_confirmation_page.remove_deleted_images(deleted)
 
+    def sample_files_recycled(self, paths):
+        self.remove_ok_images(paths)
+        page = self.catalog_page
+        if page.scan and any(path.is_relative_to(page.scan.root) for path in paths):
+            page.start_scan(selected_image=page.current.image if page.current else None)
+
     def open_inference_results(self):
         self.inference_page.set_runs(self.list_runs(), self.run_selector.currentData())
         self.navigate(self.results_index)
@@ -1060,6 +1072,7 @@ class EvaluationWindow(QMainWindow):
         self.production_page.close()
         self.dataset_stats_page.close()
         self.ok_samples_page.close()
+        self.sample_search_page.close()
         self.ok_split_page.close()
         self.ok_crop_page.close()
         self.training_split_page.close()

@@ -279,7 +279,7 @@ class WorkbenchTask:
         self.timer = QTimer(layout.parentWidget(), interval=100)
         self.timer.timeout.connect(self.poll)
 
-    def start(self, title, action, finished, *args, failed=None, **options):
+    def start(self, title, action, finished, *args, failed=None, lock_controls=True, **options):
         if self.pending is not None:
             return
         self.cancel.clear()
@@ -287,8 +287,9 @@ class WorkbenchTask:
         self.status.setText(title)
         self.progress.begin()
         self.stop.show()
-        if self.controls is not None:
-            self.controls.setEnabled(False)
+        self.locked_controls = self.controls if lock_controls else None
+        if self.locked_controls is not None:
+            self.locked_controls.setEnabled(False)
         self.finished = finished
         self.failed = failed
         self.pending = self.executor.submit(action, *args, cancel=self.cancel, **options)
@@ -307,8 +308,8 @@ class WorkbenchTask:
         pending, self.pending = self.pending, None
         self.timer.stop()
         self.stop.hide()
-        if self.controls is not None:
-            self.controls.setEnabled(True)
+        if self.locked_controls is not None:
+            self.locked_controls.setEnabled(True)
         try:
             result = pending.result()
             self.progress.complete()

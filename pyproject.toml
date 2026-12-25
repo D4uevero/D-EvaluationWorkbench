@@ -13,6 +13,7 @@ dependencies = [
     "Pillow>=10.3,<13",
     "numpy>=2,<3",
     "pypinyin>=0.55,<0.56",
+    "PyYAML>=6,<7",
     "ultralytics==8.4.216",
 ]
 
