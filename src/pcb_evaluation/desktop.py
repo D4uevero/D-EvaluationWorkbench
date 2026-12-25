@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QEventLoop, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QIcon
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QMainWindow, QMessageBox,
     QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget,
@@ -43,6 +43,9 @@ from .tasks import TaskExecutor
 from .training_split_page import TrainingSplitPage
 from .workbench_widgets import CatalogController, DatasetPicker, WorkbenchTask
 from .yolo_test_dialog import YoloTestDialog
+
+
+WORKBENCH_ICON = Path(__file__).with_name("pcb-workbench.ico")
 
 
 class EvaluationWindow(QMainWindow):
@@ -1087,8 +1090,13 @@ class EvaluationWindow(QMainWindow):
 
 
 def create_application(arguments):
+    if sys.platform == "win32":
+        from .windows_shell import set_process_app_id
+
+        set_process_app_id()
     app = QApplication(arguments)
     app.setApplicationName("PCB 模型评估")
+    app.setWindowIcon(QIcon(str(WORKBENCH_ICON)))
     app.setStyle("Fusion")
     family = "Microsoft YaHei UI"
     windows = os.environ.get("WINDIR")
@@ -1112,7 +1120,10 @@ def show_main_window(app, window):
 
     from ctypes import byref, sizeof, windll, wintypes
 
+    from .windows_shell import set_window_taskbar_properties
+
     hwnd = wintypes.HWND(int(window.winId()))
+    set_window_taskbar_properties(hwnd, WORKBENCH_ICON)
     cloak_attribute = 13  # DWMWA_CLOAK keeps the window composed but invisible.
     cloaked = wintypes.BOOL(True)
     set_attribute = windll.dwmapi.DwmSetWindowAttribute

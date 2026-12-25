@@ -28,7 +28,7 @@ dataset-manager = "dataset_manager.main:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pcb_evaluation = ["theme.qss"]
+pcb_evaluation = ["theme.qss", "pcb-workbench.ico"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

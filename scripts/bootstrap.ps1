@@ -18,17 +18,16 @@ function New-WorkbenchShortcut {
         throw "The project .venv is not ready. Run setup_environment.bat first."
     }
     $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $project "PCB Workbench.lnk"))
+    $shortcutPath = Join-Path $project "PCB Workbench.lnk"
+    $shortcut = $shell.CreateShortcut($shortcutPath)
     $shortcut.TargetPath = $windowedPython
     $shortcut.Arguments = '-I -B "{0}"' -f (Join-Path $PSScriptRoot "launch.pyw")
     $shortcut.WorkingDirectory = $project
+    $shortcut.IconLocation = (Join-Path $project "src\pcb_evaluation\pcb-workbench.ico") + ",0"
     $shortcut.Description = "Open PCB Data and Evaluation Workbench"
     $shortcut.Save()
-}
-
-if ($ShortcutOnly) {
-    New-WorkbenchShortcut
-    return
+    $shellIntegration = Join-Path $project "src\pcb_evaluation\windows_shell.py"
+    Invoke-Python $localPython @("-I", "-B", $shellIntegration, $shortcutPath)
 }
 
 function Test-Python([string]$PythonPath, [switch]$Runtime, [switch]$Base) {
@@ -79,6 +78,11 @@ function Invoke-Python([string]$PythonPath, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) {
         throw "Python exited with code $LASTEXITCODE."
     }
+}
+
+if ($ShortcutOnly) {
+    New-WorkbenchShortcut
+    return
 }
 
 function Find-BasePython {
