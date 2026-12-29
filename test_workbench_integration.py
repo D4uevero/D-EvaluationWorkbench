@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from pcb_evaluation.augmented_split import AugmentedSplit
 from pcb_evaluation.dataset_catalog import Dataset, DatasetCatalog, scan_labelme
@@ -241,6 +241,43 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                 count, failures = recycle_candidates(dataset, candidates)
             self.assertEqual(count, 0)
             self.assertTrue(failures)
+            recycle.assert_not_called()
+
+    def test_blank_check_uses_texture_inside_each_pcb_outline(self):
+        with TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            empty = Image.new("RGB", (260, 180), (232, 232, 232))
+            empty.save(source / "background.png")
+
+            low_texture = empty.copy()
+            draw = ImageDraw.Draw(low_texture)
+            draw.polygon(((16, 18), (215, 18), (16, 158)), fill=(145, 30, 38))
+            # The striped background is inside the bounding rectangle but outside the board.
+            for x in range(115, 211, 8):
+                draw.line((x, 105, x, 151), fill="black", width=2)
+            for y in range(105, 152, 8):
+                draw.line((115, y, 210, y), fill="black", width=2)
+            low_texture.save(source / "red-flat.png")
+
+            textured = empty.copy()
+            draw = ImageDraw.Draw(textured)
+            draw.rectangle((12, 20, 135, 165), fill=(35, 70, 160))
+            draw.rectangle((165, 32, 244, 133), fill=(35, 70, 160))
+            for x in range(170, 241, 8):
+                draw.line((x, 38, x, 128), fill=(75, 115, 230), width=2)
+            for y in range(38, 129, 8):
+                draw.line((170, y, 240, y), fill=(75, 115, 230), width=2)
+            textured.save(source / "blue-two-regions.png")
+            (source / "broken.png").write_bytes(b"not an image")
+
+            with patch("pcb_evaluation.dataset_processing.recycle_file") as recycle:
+                candidates, issues = cleanup_candidates(Dataset.from_paths(source), "blank", 100)
+
+            self.assertEqual({row.image: row.reason for row in candidates}, {
+                "background.png": "待复核：未定位到 PCB 区域",
+                "red-flat.png": "待复核：PCB 区域纹理偏低，最大边缘连通域面积 0",
+            })
+            self.assertEqual(issues, ["broken.png：图片解码失败"])
             recycle.assert_not_called()
 
     def test_evaluation_feedback_feeds_the_existing_incremental_manifest(self):

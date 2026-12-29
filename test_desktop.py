@@ -790,6 +790,120 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         window.close()
 
 
+def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_path, qt_app, monkeypatch):
+    from time import monotonic, sleep
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+    from pcb_evaluation import dataset_processing, processing_pages
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source = tmp_path / "source"
+    source.mkdir()
+    paths = [source / f"{name}.png" for name in ("first", "second", "third")]
+    for path in paths:
+        Image.new("RGB", (100, 65), "white").save(path)
+    annotation = paths[0].with_suffix(".json")
+    write_json(annotation, {"imagePath": paths[0].name, "shapes": []})
+    candidates = [dataset_processing.CleanupCandidate(
+        paths[0].name, annotation.name, "待复核：PCB 区域纹理偏低",
+        (file_version(paths[0]), file_version(annotation)), (100, 65),
+        (((10, 10), (90, 10), (10, 50)),),
+    )] + [dataset_processing.CleanupCandidate(
+        path.name, None, "待复核：未定位到 PCB 区域", (file_version(path), None),
+    ) for path in paths[1:]]
+    monkeypatch.setattr(processing_pages, "cleanup_candidates", lambda *args, **kwargs: (candidates, ["检查错误"]))
+    recycled = []
+    monkeypatch.setattr(dataset_processing, "recycle_file", lambda path: recycled.append(path.name))
+    answer = QMessageBox.StandardButton.No
+    prompts = []
+
+    def confirm(_parent, _title, message):
+        prompts.append(message)
+        return answer
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+
+    def finish(job):
+        deadline = monotonic() + 10
+        while job.pending is not None and monotonic() < deadline:
+            qt_app.processEvents()
+            sleep(0.01)
+        assert job.pending is None, job.status.text()
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        window.open_group(window.preprocessing_index)
+        page = window.preprocessing_page
+        dataset = Dataset.from_paths(source)
+        window.catalog.add(dataset)
+        page.select(dataset)
+        page.operation.button(5).click()
+        page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
+        page.start_button.click()
+        finish(page.job)
+        review = page.blank_review
+        assert review.isVisible() and not page.details.isVisible()
+        assert review.current_candidate() == candidates[0]
+        assert review.show_outline.isVisible()
+        assert not review.preview.image.isNull() and len(review.preview.overlays) == 1
+        assert review.results.hasFocus()
+        review.show_outline.click()
+        assert not review.preview.overlays
+        review.results.setCurrentCell(1, 1)
+        assert review.show_outline.isHidden() and not review.preview.image.isNull()
+        review.results.setCurrentCell(0, 1)
+        assert review.show_outline.isVisible() and not review.preview.overlays
+        assert review.results.rowCount() == 4
+        assert not review.recycle_checked.isEnabled()
+        review.select_all.click()
+        assert review.selected_candidates() == tuple(candidates)
+        review.select_all.click()
+        assert review.selected_candidates() == ()
+        review.results.item(2, 0).setCheckState(Qt.CheckState.Checked)
+        assert review.select_all.checkState() == Qt.CheckState.PartiallyChecked
+        review.results.setFocus()
+        QTest.keyClick(review.results, Qt.Key.Key_A)
+        assert review.current_candidate() == candidates[0]
+        QTest.keyClick(review.results, Qt.Key.Key_D)
+        assert review.current_candidate() == candidates[1]
+        assert candidates[1].image in review.file_info.text()
+        review.preview.setFocus()
+        QTest.keyClick(review.preview, Qt.Key.Key_D)
+        QTest.keyClick(review.preview, Qt.Key.Key_D)
+        assert review.current_candidate() == candidates[2]
+        assert review.selected_candidates() == (candidates[2],)
+        QTest.keyClick(review.preview, Qt.Key.Key_A)
+        QTest.keyClick(review.preview, Qt.Key.Key_A)
+        assert review.current_candidate() == candidates[0]
+
+        review.recycle_current.click()
+        assert page.job.pending is None and recycled == []
+        assert "first.png" in prompts[-1]
+        answer = QMessageBox.StandardButton.Yes
+        review.recycle_current.click()
+        finish(page.job)
+        assert recycled == ["first.png", "first.json"]
+        assert review.current_candidate() == candidates[1]
+        assert review.selected_candidates() == (candidates[2],)
+
+        Image.new("RGB", (125, 100), "black").save(paths[1])
+        review.select_all.click()
+        review.recycle_checked.click()
+        finish(page.job)
+        assert recycled == ["first.png", "first.json", "third.png"]
+        assert review.current_candidate() == candidates[1]
+        assert review.selected_candidates() == (candidates[1],)
+        assert not review.recycle_current.isEnabled()
+        assert review.results.rowCount() == 3
+        assert "文件已变化" in review.results.item(2, 2).text()
+    finally:
+        window.close()
+
+
 def test_annotation_batches_retry_flat_collision_and_handoff_ok_batch(tmp_path, qt_app, monkeypatch):
     from time import monotonic, sleep
 

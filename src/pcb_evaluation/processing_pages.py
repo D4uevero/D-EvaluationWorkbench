@@ -12,9 +12,11 @@ from PySide6.QtWidgets import (
 )
 
 from .augmentation_options import AugmentationOptions
+from .blank_review import BlankReview
 from .dataset_processing import (
     ANNOTATED_BATCH, OK_CANDIDATE_BATCH, AnnotationBatchCollision, LabelOutput,
-    cleanup_candidates, export_annotation_batches, preprocess_dataset, recycle_candidates, rename_labels,
+    cleanup_candidates, export_annotation_batches, preprocess_dataset, recycle_candidate_images,
+    recycle_candidates, rename_labels,
 )
 from .detection_formats import export_classification, export_detection_format, load_roi_dataset, read_roi_result
 from .preannotation import PreannotationSettings, preannotate, preannotation_images
@@ -200,6 +202,9 @@ class PreprocessingPage:
         self.details.setMinimumHeight(108)
         self.details.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         controls.addWidget(self.details, 1)
+        self.blank_review = BlankReview(self.recycle_review_items)
+        self.blank_review.hide()
+        controls.addWidget(self.blank_review, 1)
 
         actions = QHBoxLayout()
         self.recycle_button = button("确认所选并移入回收站…", self.recycle)
@@ -264,10 +269,17 @@ class PreprocessingPage:
             self.details.setRowCount(0)
         self.candidates = []
         self.candidate_dataset = None
+        self.blank_review.clear()
+        blank_check = self.is_blank_check()
+        self.blank_review.setVisible(blank_check)
+        self.details.setVisible(not blank_check)
         self.update_recycle()
 
+    def is_blank_check(self):
+        return self.current_operation() == "inspect" and self.check_mode.currentData() == "blank"
+
     def update_recycle(self):
-        self.recycle_button.setVisible(bool(self.candidates))
+        self.recycle_button.setVisible(bool(self.candidates) and not self.is_blank_check())
         self.recycle_button.setEnabled(any(index.row() < len(self.candidates)
                                            for index in self.details.selectionModel().selectedRows()))
 
@@ -379,10 +391,34 @@ class PreprocessingPage:
     def show_candidates(self, dataset, result):
         self.candidate_dataset = dataset
         self.candidates, issues = result
-        fill_table(self.details, [(item.image, item.reason, item.annotation or "") for item in self.candidates]
-                   + [("", "检查失败", error) for error in issues])
-        self.job.status.setText(f"找到 {len(self.candidates):,} 张候选图片。请选中要移入回收站的条目。")
+        count = len(self.candidates)
+        if self.is_blank_check():
+            self.blank_review.set_results(dataset, self.candidates, issues)
+            self.job.status.setText(f"{count:,} 张图片待复核 · {len(issues):,} 张检查失败。")
+        else:
+            fill_table(self.details, [(item.image, item.reason, item.annotation or "") for item in self.candidates]
+                       + [("", "检查失败", error) for error in issues])
+            self.job.status.setText(f"找到 {count:,} 张候选图片。请选中要移入回收站的条目。")
         self.update_recycle()
+
+    def recycle_review_items(self, candidates):
+        selected = tuple(item for item in candidates if item is not None)
+        if not selected or self.candidate_dataset is None or self.job.pending is not None:
+            return
+        target = f"「{selected[0].image}」" if len(selected) == 1 else f"{len(selected):,} 张勾选图片"
+        if QMessageBox.question(
+            self.panel, "确认移入回收站", f"将 {target} 及已配对 JSON 移入系统回收站？"
+        ) == QMessageBox.StandardButton.Yes:
+            self.job.start("正在复查配对并移入回收站…", recycle_candidate_images, self.review_recycled,
+                           self.candidate_dataset, selected, progress=self.job.progress.record)
+
+    def review_recycled(self, result):
+        recycled, issues = result
+        self.blank_review.finish_recycling(recycled, issues)
+        self.candidates = list(self.blank_review.candidates)
+        self.job.status.setText(
+            f"已回收 {len(recycled):,} 张 · 剩余 {len(self.candidates):,} 张待复核 · {len(issues):,} 条需查看的结果"
+        )
 
     def recycle(self):
         selected = [self.candidates[index.row()] for index in self.details.selectionModel().selectedRows()

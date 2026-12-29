@@ -422,6 +422,8 @@ class CleanupCandidate:
     annotation: str | None
     reason: str
     versions: tuple
+    image_size: tuple[int, int] | None = None
+    outlines: tuple[tuple[tuple[int, int], ...], ...] = ()
 
 
 def cleanup_candidates(dataset, mode, minimum_area, cancel=None, *, progress=None, workers=4):
@@ -442,14 +444,22 @@ def cleanup_candidates(dataset, mode, minimum_area, cancel=None, *, progress=Non
             path = source_file(scan.root, sample.image, IMAGE_SUFFIXES)
             version = file_version(path)
             reason = "缺少标注"
+            result = None
             if detector is not None:
                 result = detector.analyze(path, minimum_area)
                 if result.has_board:
                     return None, None
-                reason = "未找到 PCB 区域" if not result.roi else f"边缘连通域面积 {result.laplacian_max_area}"
+                if result.reason == "no_pcb_region":
+                    reason = "待复核：未定位到 PCB 区域"
+                else:
+                    reason = f"待复核：PCB 区域纹理偏低，最大边缘连通域面积 {result.laplacian_max_area}"
             annotation = source_file(scan.root, sample.annotation, {".json"}) if sample.annotation else None
-            return CleanupCandidate(sample.image, sample.annotation, reason,
-                                    (version, file_version(annotation) if annotation else None)), None
+            return CleanupCandidate(
+                sample.image, sample.annotation, reason,
+                (version, file_version(annotation) if annotation else None),
+                image_size=result.image_size if result is not None else None,
+                outlines=result.outlines if result is not None else (),
+            ), None
         except (OSError, ValueError, RuntimeError) as error:
             return None, f"{sample.image}：{error}"
 
@@ -464,9 +474,15 @@ def cleanup_candidates(dataset, mode, minimum_area, cancel=None, *, progress=Non
 
 
 def recycle_candidates(dataset, candidates, cancel=None, *, progress=None):
+    recycled, issues = recycle_candidate_images(dataset, candidates, cancel, progress=progress)
+    return len(recycled), issues
+
+
+def recycle_candidate_images(dataset, candidates, cancel=None, *, progress=None):
+    """Return the images actually recycled so the review can retain unfinished entries."""
     scan = scan_labelme(dataset, cancel)
     by_image = {sample.image: sample for sample in scan.samples}
-    count = 0
+    recycled = []
     issues = []
     for candidate in measured(candidates, progress, total=len(candidates)):
         if cancel is not None and cancel.is_set():
@@ -482,9 +498,9 @@ def recycle_candidates(dataset, candidates, cancel=None, *, progress=None):
             if (file_version(image), file_version(annotation) if annotation else None) != candidate.versions:
                 raise ValueError("文件已变化，请重新检查。")
             recycle_file(image)
-            count += 1
+            recycled.append(candidate.image)
             if annotation:
                 recycle_file(annotation)
         except (OSError, ValueError) as error:
             issues.append(f"{candidate.image}：{error}")
-    return count, issues
+    return recycled, issues

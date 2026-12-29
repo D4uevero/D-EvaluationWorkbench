@@ -3,7 +3,7 @@
 from threading import Lock
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QKeySequence, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QBrush, QColor, QImage, QKeySequence, QPen, QPixmap, QPolygonF, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QFrame, QGraphicsItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QProgressBar, QPushButton, QSizePolicy,
@@ -340,11 +340,20 @@ class ImagePreview(QGraphicsView):
         pen.setCosmetic(True)
         return pen
 
-    def set_boxes(self, entries):
-        scene = self.scene()
+    def clear_overlays(self):
         for item in self.overlays:
-            scene.removeItem(item)
+            self.scene().removeItem(item)
         self.overlays.clear()
+
+    def set_outlines(self, outlines, color):
+        self.clear_overlays()
+        for points in outlines:
+            polygon = QPolygonF([QPointF(x, y) for x, y in points])
+            self.overlays.append(self.scene().addPolygon(polygon, self.pen(color)))
+
+    def set_boxes(self, entries):
+        self.clear_overlays()
+        scene = self.scene()
         for index, entry in sorted(enumerate(entries), key=lambda item: item[1][3]):
             coordinates, caption, color, selected, dashed = entry
             x1, y1, x2, y2 = coordinates

@@ -8,77 +8,57 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .pcb_regions import Bbox, RegionOptions, analyze_profiles, contour_mask, read_image
+
 
 @dataclass(frozen=True, slots=True)
 class BlankImageAnalysis:
     has_board: bool
     reason: str
-    roi: tuple[int, int, int, int] | None
+    roi: Bbox | None
     laplacian_max_area: int
+    image_size: tuple[int, int] | None = None
+    outlines: tuple[tuple[tuple[int, int], ...], ...] = ()
 
 
 class PcbBlankDetector:
-    """使用绿色 PCB ROI 与 Laplacian 连通域判断画面是否有板。"""
+    """使用多色 PCB 轮廓内的纹理判断是否需要人工复核。"""
+
+    def __init__(self) -> None:
+        self._region_options = RegionOptions()
 
     def analyze(self, image_path: str | Path, min_area: int = 100) -> BlankImageAnalysis:
-        image = self._read_image(Path(image_path))
-        roi = self._get_pcb_roi(image)
-        if roi is None:
-            return BlankImageAnalysis(False, "no_pcb_region", None, 0)
-        x, y, width, height = roi
-        max_area = self._laplacian_max_area(
-            image[y:y + height, x:x + width], threshold=8.0
+        image = read_image(Path(image_path))
+        image_size = (image.shape[1], image.shape[0])
+        measurements = []
+        try:
+            result, _, _ = analyze_profiles(image, self._region_options)
+            for region in result.regions:
+                x, y, width, height = region.bbox
+                mask = contour_mask(region.contour, region.bbox)
+                pixels = image[y:y + height, x:x + width]
+                area = self._laplacian_max_area(pixels, mask, threshold=8.0)
+                measurements.append((area, region.bbox))
+        except cv2.error as error:
+            raise ValueError("PCB 区域或纹理分析失败") from error
+        if not measurements:
+            return BlankImageAnalysis(False, "no_pcb_region", None, 0, image_size)
+        max_area, roi = max(measurements, key=lambda measurement: measurement[0])
+        has_board = max_area >= max(1, int(min_area))
+        outlines = () if has_board else tuple(
+            tuple(map(tuple, region.contour.reshape(-1, 2).tolist())) for region in result.regions
         )
         return BlankImageAnalysis(
-            has_board=max_area >= max(1, int(min_area)),
-            reason="board_present" if max_area >= max(1, int(min_area)) else "empty_board",
+            has_board=has_board,
+            reason="board_present" if has_board else "low_texture",
             roi=roi,
             laplacian_max_area=max_area,
+            image_size=image_size,
+            outlines=outlines,
         )
 
     @staticmethod
-    def _read_image(path: Path) -> np.ndarray:
-        encoded = np.fromfile(path, dtype=np.uint8)
-        try:
-            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        except cv2.error as error:
-            raise ValueError("图片解码失败") from error
-        if image is None or image.size == 0:
-            raise ValueError("图片解码失败")
-        return image
-
-    @staticmethod
-    def _get_pcb_roi(image: np.ndarray) -> tuple[int, int, int, int] | None:
-        top_half = image[:max(1, image.shape[0] // 2), :]
-        top_gray = cv2.cvtColor(top_half, cv2.COLOR_BGR2GRAY)
-        top_white_ratio = float(np.mean(top_gray > 225))
-        offset_y = image.shape[0] // 2 if top_white_ratio > 0.7 else 0
-        working = image[offset_y:, :]
-
-        hsv = cv2.cvtColor(working, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(
-            hsv,
-            np.asarray((35, 25, 10), dtype=np.uint8),
-            np.asarray((90, 255, 200), dtype=np.uint8),
-        )
-        kernel = np.ones((20, 20), dtype=np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        contours, _ = cv2.findContours(
-            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        if not contours:
-            return None
-        contour = max(contours, key=cv2.contourArea)
-        if float(cv2.contourArea(contour)) < 10_000.0:
-            return None
-        x, y, width, height = cv2.boundingRect(contour)
-        y += offset_y
-        if width <= 0 or height <= 0:
-            return None
-        return int(x), int(y), int(width), int(height)
-
-    @staticmethod
-    def _laplacian_max_area(image: np.ndarray, threshold: float) -> int:
+    def _laplacian_max_area(image: np.ndarray, mask: np.ndarray, threshold: float) -> int:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
         small = gray[::2, ::2]
         if min(small.shape) < 3:
@@ -90,7 +70,16 @@ class PcbBlankDetector:
             + small[1:-1, 2:]
             - 4 * small[1:-1, 1:-1]
         )
-        binary = np.ascontiguousarray(np.abs(laplacian) > threshold, dtype=np.uint8)
+        # Require all five Laplacian samples inside the outline to exclude its boundary.
+        inside = mask[::2, ::2] != 0
+        interior = (
+            inside[1:-1, 1:-1]
+            & inside[:-2, 1:-1]
+            & inside[2:, 1:-1]
+            & inside[1:-1, :-2]
+            & inside[1:-1, 2:]
+        )
+        binary = np.ascontiguousarray(interior & (np.abs(laplacian) > threshold), dtype=np.uint8)
         if not np.any(binary):
             return 0
         count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
