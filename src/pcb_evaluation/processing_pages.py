@@ -4,15 +4,15 @@ from collections import Counter
 import csv
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout,
-    QLineEdit, QMessageBox, QRadioButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QRadioButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from .augmentation_options import AugmentationOptions
-from .blank_review import BlankReview
+from .blank_review import BlankReview, show_candidate_preview
 from .dataset_processing import (
     ANNOTATED_BATCH, OK_CANDIDATE_BATCH, AnnotationBatchCollision, LabelOutput,
     cleanup_candidates, export_annotation_batches, preprocess_dataset, recycle_candidate_images,
@@ -20,7 +20,7 @@ from .dataset_processing import (
 )
 from .detection_formats import export_classification, export_detection_format, load_roi_dataset, read_roi_result
 from .preannotation import PreannotationSettings, preannotate, preannotation_images
-from .qt_widgets import PathField, button, card, fill_table, label, table
+from .qt_widgets import ImagePreview, PathField, button, card, fill_table, image_shortcuts, label, table
 from .training_export import AugmentedExportPlan, YoloExportPlan, export_planned_split, export_yolo, load_augmented_plan
 from .training_export_dialog import YoloExportOptions
 from .training_split import ASSIGNMENTS, EXCLUDED
@@ -201,7 +201,25 @@ class PreprocessingPage:
         self.details = table(("图片或文件", "状态", "详情"))
         self.details.setMinimumHeight(108)
         self.details.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        controls.addWidget(self.details, 1)
+        self.details_area = QSplitter(Qt.Orientation.Horizontal)
+        self.details_area.setChildrenCollapsible(False)
+        self.details_area.addWidget(self.details)
+        self.missing_preview_panel = QWidget()
+        missing_preview_layout = QVBoxLayout(self.missing_preview_panel)
+        missing_preview_layout.setContentsMargins(6, 0, 0, 0)
+        self.missing_preview = ImagePreview()
+        self.missing_preview.setAccessibleName("缺少配对 JSON 的图片预览")
+        self.missing_preview.setToolTip("A 上一张，D 下一张。Ctrl + 滚轮缩放，拖动查看图片。")
+        self.missing_file_info = label("", "muted", wrap=True)
+        missing_preview_layout.addWidget(self.missing_preview, 1)
+        missing_preview_layout.addWidget(self.missing_file_info)
+        self.details_area.addWidget(self.missing_preview_panel)
+        self.details_area.setSizes([500, 620])
+        self.details_area.setStretchFactor(0, 5)
+        self.details_area.setStretchFactor(1, 6)
+        self.missing_preview_shortcuts = image_shortcuts(self.details_area, self.move_missing_preview)
+        self.details.selectionModel().currentRowChanged.connect(self.show_missing_preview)
+        controls.addWidget(self.details_area, 1)
         self.blank_review = BlankReview(self.recycle_review_items)
         self.blank_review.hide()
         controls.addWidget(self.blank_review, 1)
@@ -270,13 +288,37 @@ class PreprocessingPage:
         self.candidates = []
         self.candidate_dataset = None
         self.blank_review.clear()
+        self.set_missing_preview_visible(False)
+        self.missing_preview.reset("请选择候选图片")
+        self.missing_file_info.clear()
         blank_check = self.is_blank_check()
         self.blank_review.setVisible(blank_check)
-        self.details.setVisible(not blank_check)
+        self.details_area.setVisible(not blank_check)
         self.update_recycle()
 
     def is_blank_check(self):
         return self.current_operation() == "inspect" and self.check_mode.currentData() == "blank"
+
+    def set_missing_preview_visible(self, visible):
+        self.missing_preview_panel.setVisible(visible)
+        for shortcut in self.missing_preview_shortcuts:
+            shortcut.setEnabled(visible)
+
+    def show_missing_preview(self, *_signal):
+        if self.missing_preview_panel.isHidden():
+            return
+        row = self.details.currentRow()
+        if self.candidate_dataset is not None and 0 <= row < len(self.candidates):
+            show_candidate_preview(self.missing_preview, self.missing_file_info,
+                                   self.candidate_dataset, self.candidates[row])
+        else:
+            self.missing_preview.reset("请选择候选图片")
+            self.missing_file_info.clear()
+
+    def move_missing_preview(self, step):
+        if self.candidates:
+            row = max(0, min(self.details.currentRow() + step, len(self.candidates) - 1))
+            self.details.setCurrentCell(row, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
 
     def update_recycle(self):
         self.recycle_button.setVisible(bool(self.candidates) and not self.is_blank_check())
@@ -396,8 +438,15 @@ class PreprocessingPage:
             self.blank_review.set_results(dataset, self.candidates, issues)
             self.job.status.setText(f"{count:,} 张图片待复核 · {len(issues):,} 张检查失败。")
         else:
-            fill_table(self.details, [(item.image, item.reason, item.annotation or "") for item in self.candidates]
-                       + [("", "检查失败", error) for error in issues])
+            with QSignalBlocker(self.details.selectionModel()):
+                fill_table(self.details, [(item.image, item.reason, item.annotation or "") for item in self.candidates]
+                           + [("", "检查失败", error) for error in issues])
+                if self.candidates:
+                    self.details.setCurrentCell(0, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+            self.set_missing_preview_visible(bool(self.candidates))
+            if self.candidates:
+                self.show_missing_preview()
+                self.details.setFocus(Qt.FocusReason.OtherFocusReason)
             self.job.status.setText(f"找到 {count:,} 张候选图片。请选中要移入回收站的条目。")
         self.update_recycle()
 

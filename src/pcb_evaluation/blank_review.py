@@ -11,6 +11,22 @@ from .qt_widgets import ImagePreview, button, fill_table, image_shortcuts, label
 from .training_export import source_file
 
 
+def show_candidate_preview(preview, file_info, dataset, candidate):
+    info = [candidate.image, candidate.reason]
+    if candidate.annotation:
+        info.append(f"配对 JSON：{candidate.annotation}")
+    try:
+        path = source_file(Path(dataset.root), candidate.image, IMAGE_SUFFIXES)
+        frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
+        preview.show_rgb_frame(frame, size=candidate.image_size)
+    except (OSError, ValueError, RuntimeError) as error:
+        preview.reset("无法显示图片")
+        file_info.setText("\n".join((*info, str(error))))
+        return False
+    file_info.setText("\n".join(info))
+    return True
+
+
 class BlankReview(QSplitter):
     def __init__(self, recycle):
         super().__init__(Qt.Orientation.Horizontal)
@@ -143,17 +159,7 @@ class BlankReview(QSplitter):
             else:
                 self.preview.reset("没有待复核图片" if self.dataset else "扫描后预览待复核图片")
             return
-        info = [candidate.image, candidate.reason]
-        if candidate.annotation:
-            info.append(f"配对 JSON：{candidate.annotation}")
-        self.file_info.setText("\n".join(info))
-        try:
-            path = source_file(Path(self.dataset.root), candidate.image, IMAGE_SUFFIXES)
-            frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
-            self.preview.show_rgb_frame(frame, size=candidate.image_size)
-        except (OSError, ValueError, RuntimeError) as error:
-            self.preview.reset("无法显示图片")
-            self.file_info.setText(f"{self.file_info.text()}\n{error}")
+        if not show_candidate_preview(self.preview, self.file_info, self.dataset, candidate):
             return
         self.show_outline.setVisible(bool(candidate.outlines))
         self.update_outline()

@@ -768,8 +768,8 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
             assert [name for name, panel in page.option_pages.items() if panel.isVisible()] == [operation]
             assert page.destination.isVisible() == (operation not in {"rename", "inspect"})
             qt_app.processEvents()
-            assert page.start_button.geometry().bottom() < page.details.geometry().top()
-            assert page.start_button.geometry().right() == page.details.geometry().right()
+            assert page.start_button.geometry().bottom() < page.details_area.geometry().top()
+            assert page.start_button.geometry().right() == page.details_area.geometry().right()
 
         page.operation.button(operations.index("inspect")).click()
         assert not page.minimum_area.isVisible()
@@ -786,6 +786,58 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         page.operation.button(1).click()
         page.start_button.click()
         assert calls[-1] == (preprocess_dataset, (dataset, page.destination.input.text(), "roi"))
+    finally:
+        window.close()
+
+
+def test_missing_json_check_previews_current_image_without_changing_selection(tmp_path, qt_app):
+    from time import monotonic, sleep
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from pcb_evaluation.dataset_catalog import Dataset
+    from pcb_evaluation.desktop import EvaluationWindow
+
+    source = tmp_path / "source"
+    source.mkdir()
+    Image.new("RGB", (100, 65), "red").save(source / "first.png")
+    Image.new("RGB", (100, 65), "blue").save(source / "second.png")
+    Image.new("RGB", (100, 65), "white").save(source / "paired.png")
+    write_json(source / "paired.json", {"imagePath": "paired.png", "shapes": []})
+
+    window = EvaluationWindow(Runs(tmp_path / "runs"))
+    try:
+        window.show()
+        window.open_group(window.preprocessing_index)
+        page = window.preprocessing_page
+        dataset = Dataset.from_paths(source)
+        window.catalog.add(dataset)
+        page.select(dataset)
+        page.operation.button(5).click()
+        page.start_button.click()
+        deadline = monotonic() + 10
+        while page.job.pending is not None and monotonic() < deadline:
+            qt_app.processEvents()
+            sleep(0.01)
+        assert page.job.pending is None, page.job.status.text()
+        assert page.missing_preview.isVisible() and not page.blank_review.isVisible()
+        assert [item.image for item in page.candidates] == ["first.png", "second.png"]
+        assert "first.png" in page.missing_file_info.text()
+        assert page.missing_preview.image.toImage().pixelColor(0, 0).name() == "#ff0000"
+        assert not page.recycle_button.isEnabled()
+
+        page.details.selectRow(0)
+        assert page.recycle_button.isEnabled()
+        QTest.keyClick(page.details, Qt.Key.Key_D)
+        assert "second.png" in page.missing_file_info.text()
+        assert page.missing_preview.image.toImage().pixelColor(0, 0).name() == "#0000ff"
+        assert [index.row() for index in page.details.selectionModel().selectedRows()] == [0]
+        QTest.keyClick(page.details, Qt.Key.Key_A)
+        assert "first.png" in page.missing_file_info.text()
+
+        page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
+        assert not page.missing_preview.isVisible() and page.blank_review.isVisible()
+        assert page.missing_preview.image.isNull()
     finally:
         window.close()
 
