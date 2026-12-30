@@ -443,7 +443,7 @@ def cleanup_candidates(dataset, mode, minimum_area, cancel=None, *, progress=Non
         try:
             path = source_file(scan.root, sample.image, IMAGE_SUFFIXES)
             version = file_version(path)
-            reason = "缺少标注"
+            reason = "缺少配对 JSON"
             result = None
             if detector is not None:
                 result = detector.analyze(path, minimum_area)

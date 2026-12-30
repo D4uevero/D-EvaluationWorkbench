@@ -1,4 +1,4 @@
-"""Preview and select suspected blank PCB images for manual cleanup."""
+"""Preview and select data-check candidates for manual cleanup."""
 
 from pathlib import Path
 
@@ -11,23 +11,7 @@ from .qt_widgets import ImagePreview, button, fill_table, image_shortcuts, label
 from .training_export import source_file
 
 
-def show_candidate_preview(preview, file_info, dataset, candidate):
-    info = [candidate.image, candidate.reason]
-    if candidate.annotation:
-        info.append(f"配对 JSON：{candidate.annotation}")
-    try:
-        path = source_file(Path(dataset.root), candidate.image, IMAGE_SUFFIXES)
-        frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
-        preview.show_rgb_frame(frame, size=candidate.image_size)
-    except (OSError, ValueError, RuntimeError) as error:
-        preview.reset("无法显示图片")
-        file_info.setText("\n".join((*info, str(error))))
-        return False
-    file_info.setText("\n".join(info))
-    return True
-
-
-class BlankReview(QSplitter):
+class CandidateReview(QSplitter):
     def __init__(self, recycle):
         super().__init__(Qt.Orientation.Horizontal)
         self.setChildrenCollapsible(False)
@@ -50,7 +34,7 @@ class BlankReview(QSplitter):
         selection.addWidget(self.recycle_checked)
         list_layout.addLayout(selection)
         self.results = table(("勾选", "图片", "复核原因"))
-        self.results.setAccessibleName("疑似空白 PCB 待复核图片")
+        self.results.setAccessibleName("数据检查待复核图片")
         self.results.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.results.setWordWrap(False)
         self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -72,7 +56,7 @@ class BlankReview(QSplitter):
         actions.addWidget(self.recycle_current)
         preview_layout.addLayout(actions)
         self.preview = ImagePreview()
-        self.preview.setAccessibleName("待复核 PCB 图片预览")
+        self.preview.setAccessibleName("待复核图片预览")
         self.preview.setToolTip("A 上一张，D 下一张。Ctrl + 滚轮缩放，拖动查看图片。")
         preview_layout.addWidget(self.preview, 1)
         self.file_info = label("", "muted", wrap=True)
@@ -159,8 +143,18 @@ class BlankReview(QSplitter):
             else:
                 self.preview.reset("没有待复核图片" if self.dataset else "扫描后预览待复核图片")
             return
-        if not show_candidate_preview(self.preview, self.file_info, self.dataset, candidate):
+        info = [candidate.image, candidate.reason]
+        if candidate.annotation:
+            info.append(f"配对 JSON：{candidate.annotation}")
+        try:
+            path = source_file(Path(self.dataset.root), candidate.image, IMAGE_SUFFIXES)
+            frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
+            self.preview.show_rgb_frame(frame, size=candidate.image_size)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.preview.reset("无法显示图片")
+            self.file_info.setText("\n".join((*info, str(error))))
             return
+        self.file_info.setText("\n".join(info))
         self.show_outline.setVisible(bool(candidate.outlines))
         self.update_outline()
         self.recycle_current.setEnabled(True)

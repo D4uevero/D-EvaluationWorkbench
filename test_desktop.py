@@ -768,8 +768,9 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
             assert [name for name, panel in page.option_pages.items() if panel.isVisible()] == [operation]
             assert page.destination.isVisible() == (operation not in {"rename", "inspect"})
             qt_app.processEvents()
-            assert page.start_button.geometry().bottom() < page.details_area.geometry().top()
-            assert page.start_button.geometry().right() == page.details_area.geometry().right()
+            results = page.candidate_review if operation == "inspect" else page.details
+            assert page.start_button.geometry().bottom() < results.geometry().top()
+            assert page.start_button.geometry().right() == results.geometry().right()
 
         page.operation.button(operations.index("inspect")).click()
         assert not page.minimum_area.isVisible()
@@ -790,11 +791,13 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         window.close()
 
 
-def test_missing_json_check_previews_current_image_without_changing_selection(tmp_path, qt_app):
+def test_missing_json_check_uses_candidate_review_and_recycles_selected_images(tmp_path, qt_app, monkeypatch):
     from time import monotonic, sleep
 
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+    from pcb_evaluation import dataset_processing
     from pcb_evaluation.dataset_catalog import Dataset
     from pcb_evaluation.desktop import EvaluationWindow
 
@@ -804,6 +807,21 @@ def test_missing_json_check_previews_current_image_without_changing_selection(tm
     Image.new("RGB", (100, 65), "blue").save(source / "second.png")
     Image.new("RGB", (100, 65), "white").save(source / "paired.png")
     write_json(source / "paired.json", {"imagePath": "paired.png", "shapes": []})
+    recycled, prompts = [], []
+    monkeypatch.setattr(dataset_processing, "recycle_file", lambda path: recycled.append(path.name))
+
+    def confirm(_parent, _title, message):
+        prompts.append(message)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+
+    def finish(job):
+        deadline = monotonic() + 10
+        while job.pending is not None and monotonic() < deadline:
+            qt_app.processEvents()
+            sleep(0.01)
+        assert job.pending is None, job.status.text()
 
     window = EvaluationWindow(Runs(tmp_path / "runs"))
     try:
@@ -814,30 +832,35 @@ def test_missing_json_check_previews_current_image_without_changing_selection(tm
         window.catalog.add(dataset)
         page.select(dataset)
         page.operation.button(5).click()
+        review = page.candidate_review
+        assert review.isVisible() and not page.details.isVisible()
+        assert review.results.rowCount() == 0 and not review.recycle_current.isEnabled()
         page.start_button.click()
-        deadline = monotonic() + 10
-        while page.job.pending is not None and monotonic() < deadline:
-            qt_app.processEvents()
-            sleep(0.01)
-        assert page.job.pending is None, page.job.status.text()
-        assert page.missing_preview.isVisible() and not page.blank_review.isVisible()
-        assert [item.image for item in page.candidates] == ["first.png", "second.png"]
-        assert "first.png" in page.missing_file_info.text()
-        assert page.missing_preview.image.toImage().pixelColor(0, 0).name() == "#ff0000"
-        assert not page.recycle_button.isEnabled()
+        finish(page.job)
+        assert [item.image for item in review.candidates] == ["first.png", "second.png"]
+        assert "缺少配对 JSON" in review.file_info.text()
+        assert review.preview.image.toImage().pixelColor(0, 0).name() == "#ff0000"
+        assert review.show_outline.isHidden() and not review.recycle_checked.isEnabled()
 
-        page.details.selectRow(0)
-        assert page.recycle_button.isEnabled()
-        QTest.keyClick(page.details, Qt.Key.Key_D)
-        assert "second.png" in page.missing_file_info.text()
-        assert page.missing_preview.image.toImage().pixelColor(0, 0).name() == "#0000ff"
-        assert [index.row() for index in page.details.selectionModel().selectedRows()] == [0]
-        QTest.keyClick(page.details, Qt.Key.Key_A)
-        assert "first.png" in page.missing_file_info.text()
+        review.select_all.click()
+        assert review.selected_candidates() == review.candidates
+        review.results.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+        QTest.keyClick(review.results, Qt.Key.Key_D)
+        assert review.current_candidate().image == "second.png"
+        assert review.preview.image.toImage().pixelColor(0, 0).name() == "#0000ff"
+        assert [item.image for item in review.selected_candidates()] == ["first.png"]
+        review.recycle_current.click()
+        finish(page.job)
+        assert recycled == ["second.png"]
+        assert "second.png" in prompts[-1] and "JSON" not in prompts[-1]
+        assert review.current_candidate().image == "first.png"
+        assert review.selected_candidates() == review.candidates
+        review.recycle_checked.click()
+        finish(page.job)
+        assert recycled == ["second.png", "first.png"] and review.results.rowCount() == 0
 
         page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
-        assert not page.missing_preview.isVisible() and page.blank_review.isVisible()
-        assert page.missing_preview.image.isNull()
+        assert review.isVisible() and review.dataset is None and review.preview.image.isNull()
     finally:
         window.close()
 
@@ -897,7 +920,7 @@ def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_pa
         page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
         page.start_button.click()
         finish(page.job)
-        review = page.blank_review
+        review = page.candidate_review
         assert review.isVisible() and not page.details.isVisible()
         assert review.current_candidate() == candidates[0]
         assert review.show_outline.isVisible()
