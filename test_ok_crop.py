@@ -49,7 +49,7 @@ class OkCropTests(unittest.TestCase):
                 with Image.new("RGB", (12, 8), color) as board:
                     board.save(directory / "board.png")
 
-            result = crop_ok_directory(source, root)
+            result = crop_ok_directory(source, root, workers=4)
 
             self.assertEqual(result.tiles, 12)
             self.assertEqual(result.errors, ())

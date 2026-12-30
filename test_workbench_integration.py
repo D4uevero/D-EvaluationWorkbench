@@ -1,6 +1,8 @@
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -216,6 +218,26 @@ class WorkbenchIntegrationTests(unittest.TestCase):
                             with Image.open(data_root / entry.image) as copied:
                                 self.assertEqual((label["imageWidth"], label["imageHeight"]), copied.size)
 
+    def test_preprocessing_outputs_are_identical_at_different_thread_counts(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            for index, label in enumerate(("a/b", "a?b", "a:b", "a_b", "a_b_2")):
+                labeled_image(source, f"{index:02}.png", "blue", [rectangle_shape(label, (8, 3, 29, 15))])
+            dataset = Dataset.from_paths(source)
+            operations = (("roi", {}), ("augment", {"augmentation": Augmentation()}))
+            for operation, options in operations:
+                reference = None
+                for workers in (1, 4, 8):
+                    with self.subTest(operation=operation, workers=workers):
+                        output, _, _, _ = preprocess_dataset(dataset, root / "output", operation,
+                                                             workers=workers, **options)
+                        files = {path.relative_to(output): path.read_bytes() for path in output.rglob("*")
+                                 if path.is_file()}
+                        if reference is None:
+                            reference = files
+                        self.assertEqual(files, reference)
+
     def test_separate_roots_and_image_path_fallback_keep_polygons_browsable(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -279,6 +301,48 @@ class WorkbenchIntegrationTests(unittest.TestCase):
             })
             self.assertEqual(issues, ["broken.png：图片解码失败"])
             recycle.assert_not_called()
+
+    def test_blank_check_reports_fast_images_and_cancels_without_dispatching_more(self):
+        from pcb_evaluation.pcb_blank_detector import BlankImageAnalysis
+
+        with TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            for name in ("a.png", "b.png", "c.png"):
+                (source / name).touch()
+            cancel = Event()
+            slow_started = Event()
+            release_slow = Event()
+            reported = Event()
+            phases = []
+            visited = []
+
+            def analyze(path, _area):
+                visited.append(path.name)
+                if path.name == "a.png":
+                    slow_started.set()
+                    if not release_slow.wait(5):
+                        raise AssertionError("The slow image was never released.")
+                elif not slow_started.wait(5):
+                    raise AssertionError("The first image did not start.")
+                return BlankImageAnalysis(False, "no_pcb_region", None, 0)
+
+            def progress(completed, _total):
+                if phases and completed == 1:
+                    cancel.set()
+                    reported.set()
+
+            detector = "pcb_evaluation.pcb_blank_detector.PcbBlankDetector.analyze"
+            with patch(detector, side_effect=analyze), ThreadPoolExecutor(1) as executor:
+                future = executor.submit(cleanup_candidates, Dataset.from_paths(source), "blank", 100,
+                                         cancel, workers=2, phase=phases.append, progress=progress)
+                try:
+                    self.assertTrue(reported.wait(4))
+                    self.assertFalse(future.done())
+                finally:
+                    release_slow.set()
+                with self.assertRaises(CancelledError):
+                    future.result(timeout=5)
+            self.assertCountEqual(visited, ["a.png", "b.png"])
 
     def test_evaluation_feedback_feeds_the_existing_incremental_manifest(self):
         with TemporaryDirectory() as temporary:

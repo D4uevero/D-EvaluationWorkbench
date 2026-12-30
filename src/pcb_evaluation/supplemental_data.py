@@ -15,7 +15,7 @@ from PIL import Image
 from .file_io import IMAGE_FORMATS, file_version, is_link, read_json, write_json
 from .grid import IMAGE_SUFFIXES, grid_bounds
 from .paths import available_grid_name, grid_group_stems, grid_tile_name
-from .progress import measured
+from .progress import data_worker_map, measured
 from .tasks import check_cancelled
 from .training_export import CLASS_IDS, YoloExportPlan, copy_image, yolo_text
 from .training_split import OK_WITHOUT_JSON, SplitEntry
@@ -423,16 +423,22 @@ class SupplementalBatch:
             staged.rename(destination)
         return new_tiles
 
-    def crop_pending(self, cancel=None, *, kind=PENDING, progress=None):
+    def crop_pending(self, cancel=None, *, kind=PENDING, progress=None, workers=1):
         failures = []
         completed = 0
         queue = [board for board, queued_kind in self.crop_queue().items() if queued_kind == kind]
-        for board in measured(queue, progress):
+        def crop(board):
             check_cancelled(cancel)
             try:
-                completed += self.crop_board(board, kind, cancel)
+                return self.crop_board(board, kind, cancel), None
             except DATA_ERRORS as error:
-                failures.append(f"{board.as_posix()}：{error}")
+                return False, f"{board.as_posix()}：{error}"
+
+        with data_worker_map(workers, cancel=cancel) as process:
+            for saved, error in measured(process(crop, queue), progress, total=len(queue)):
+                completed += saved
+                if error is not None:
+                    failures.append(error)
         return completed, tuple(failures)
 
     def crop_board(self, board, kind, cancel):
@@ -560,7 +566,7 @@ class SupplementalBatch:
             directory.rmdir()
         return len(directories), len(moved)
 
-    def import_directory(self, directory, cancel=None, *, progress=None):
+    def import_directory(self, directory, cancel=None, *, progress=None, workers=1):
         source = resolve_image_input(directory)
         if not source.is_dir():
             raise ValueError("请选择包含图片的文件夹。")
@@ -577,18 +583,24 @@ class SupplementalBatch:
         existing = {tile.source: tile.image for board, (original, directory) in locations.items()
                     if self.is_cropped(board, locations, flat_crops)
                     for tile in self.board_tiles(board, directory, stored_original=original)}
-        for relative in measured(images, progress):
+        def load(relative):
             check_cancelled(cancel)
             try:
                 original = resolve_image_input(source / relative)
                 if original in existing:
-                    selected.append(existing[original])
-                    continue
-                image = self.cache_direct_image(original, cancel)
-                loaded[image] = original
-                selected.append(image)
+                    return existing[original], None, None
+                return self.cache_direct_image(original, cancel), original, None
             except DATA_ERRORS as error:
-                failures.append(f"{relative.as_posix()}：{error}")
+                return None, None, f"{relative.as_posix()}：{error}"
+
+        with data_worker_map(workers, cancel=cancel) as process:
+            for image, original, error in measured(process(load, images), progress, total=len(images)):
+                if error is not None:
+                    failures.append(error)
+                else:
+                    selected.append(image)
+                    if original is not None:
+                        loaded[image] = original
         direct_root = self.direct_root.resolve()
         with self.write_batch() as connection:
             check_cancelled(cancel)

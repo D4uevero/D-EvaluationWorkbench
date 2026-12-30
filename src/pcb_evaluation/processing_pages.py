@@ -23,7 +23,7 @@ from .qt_widgets import PathField, button, card, fill_table, label, table
 from .training_export import AugmentedExportPlan, YoloExportPlan, export_planned_split, export_yolo, load_augmented_plan
 from .training_export_dialog import YoloExportOptions
 from .training_split import ASSIGNMENTS, EXCLUDED
-from .workbench_widgets import DatasetPicker, WorkbenchTask
+from .workbench_widgets import DatasetPicker, WorkbenchTask, add_processing_threads
 
 
 def choice(options):
@@ -118,6 +118,9 @@ class PreprocessingPage:
         self.start_button = button("", self.start, "primary")
         output_row = QHBoxLayout()
         output_row.addWidget(self.destination, 1)
+        output_row.addStretch()
+        self.workers = add_processing_threads(output_row, "preprocessing/processingThreads")
+        self.workers.setToolTip("同时处理图片或标注的后台线程数")
         output_row.addWidget(self.start_button, alignment=Qt.AlignmentFlag.AlignRight)
         controls.addLayout(output_row)
 
@@ -199,7 +202,7 @@ class PreprocessingPage:
         self.details.setMinimumHeight(108)
         self.details.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         controls.addWidget(self.details, 1)
-        self.candidate_review = CandidateReview(self.recycle_review_items)
+        self.candidate_review = CandidateReview(self.recycle_review_items, tasks)
         self.candidate_review.hide()
         controls.addWidget(self.candidate_review, 1)
 
@@ -274,10 +277,12 @@ class PreprocessingPage:
         self.clear_candidates()
         self.details.setRowCount(0)
         progress = self.job.progress.record
+        workers = self.workers.value()
         if operation == "inspect":
-            self.job.start("正在检查候选图片…", cleanup_candidates,
+            self.job.start("正在扫描目录并配对标注…", cleanup_candidates,
                            lambda result: self.show_candidates(dataset, result), dataset,
-                           self.check_mode.currentData(), self.minimum_area.value(), progress=progress)
+                           self.check_mode.currentData(), self.minimum_area.value(), progress=progress,
+                           phase=self.job.record_phase, workers=workers, show_counts=True)
             return
         if operation == "rename":
             old, new = self.old_name.text().strip(), self.new_name.text().strip()
@@ -286,7 +291,8 @@ class PreprocessingPage:
                 return
             if QMessageBox.question(self.panel, "确认批量重命名", f"将原 JSON 中的「{old}」精确替换为「{new}」？"
                                     ) == QMessageBox.StandardButton.Yes:
-                self.job.start("正在检查并写入标签…", rename_labels, self.renamed, dataset, old, new, progress=progress)
+                self.job.start("正在扫描目录并配对标注…", rename_labels, self.renamed, dataset, old, new,
+                               progress=progress, phase=self.job.record_phase, workers=workers, show_counts=True)
             return
         destination = self.destination.input.text().strip()
         if not destination:
@@ -303,7 +309,8 @@ class PreprocessingPage:
             self.job.start("正在扫描标注状态…", export_annotation_batches, self.show_annotation_batches,
                            dataset, destination, flatten=self.batch_layout.currentData(), rename_conflicts=rename_conflicts,
                            include_annotated=self.include_annotated.isChecked(), include_ok=self.include_ok.isChecked(),
-                           progress=progress, phase=self.job.record_phase, failed=self.show_batch_failure)
+                           progress=progress, phase=self.job.record_phase, workers=workers, show_counts=True,
+                           failed=self.show_batch_failure)
             return
         settings = {"rows": self.rows.value(), "columns": self.columns.value(), "padding": self.padding.value(),
                     "keep_empty": self.keep_empty.isChecked(), "separator": self.separator.text(),
@@ -316,8 +323,8 @@ class PreprocessingPage:
             except ValueError as error:
                 self.job.status.setText(str(error))
                 return
-        self.job.start("正在生成处理结果…", preprocess_dataset, self.show_result, dataset, destination, operation,
-                       progress=progress, **settings)
+        self.job.start("正在扫描目录并配对标注…", preprocess_dataset, self.show_result, dataset, destination, operation,
+                       progress=progress, phase=self.job.record_phase, workers=workers, show_counts=True, **settings)
 
     def renamed(self, result):
         self.job.status.setText(f"已更新 {result[0]} 个 JSON 中的 {result[1]} 个标签。")
@@ -371,6 +378,9 @@ class PreprocessingPage:
             self.handoff(self.ok_candidates, "ok_samples")
 
     def show_candidates(self, dataset, result):
+        if self.dataset.currentData() != dataset or self.current_operation() != "inspect":
+            self.job.status.setText("数据来源或处理方式已更改，请重新扫描候选。")
+            return
         candidates, issues = result
         self.candidate_review.set_results(dataset, candidates, issues)
         self.job.status.setText(f"{len(candidates):,} 张图片待复核 · {len(issues):,} 张检查失败。")
@@ -387,7 +397,8 @@ class PreprocessingPage:
             self.panel, "确认移入回收站", f"将 {target} 移入系统回收站？"
         ) == QMessageBox.StandardButton.Yes:
             self.job.start("正在复查配对并移入回收站…", recycle_candidate_images, self.review_recycled,
-                           dataset, selected, progress=self.job.progress.record)
+                           dataset, selected, progress=self.job.progress.record, phase=self.job.record_phase,
+                           workers=self.workers.value(), show_counts=True)
 
     def review_recycled(self, result):
         recycled, issues = result
@@ -399,6 +410,7 @@ class PreprocessingPage:
 
     def close(self):
         self.job.close()
+        self.candidate_review.close_preview()
 
 
 class PreannotationPage:
@@ -432,6 +444,8 @@ class PreannotationPage:
         form.addRow("运行设备", self.device)
         form.addRow(self.only_missing)
         actions = QHBoxLayout()
+        self.workers = add_processing_threads(actions, "preannotation/processingThreads")
+        self.workers.setToolTip("扫描原图和标注、写出预标注时使用的线程数")
         actions.addWidget(button("生成预标注", self.start, "primary"))
         self.review = button("浏览并确认结果", self.open_result)
         self.review.setEnabled(False)
@@ -457,8 +471,9 @@ class PreannotationPage:
         settings = PreannotationSettings(self.task.currentData(), self.size.value(), self.confidence.value(),
                                          self.iou.value(), self.batch.value(), self.device.text(),
                                          self.only_missing.isChecked())
-        self.job.start("正在批量推理并生成 LabelMe 标注…", preannotate, self.finished, dataset, weights, output,
-                       settings, progress=self.job.progress.record)
+        self.job.start("正在扫描目录并配对标注…", preannotate, self.finished, dataset, weights, output,
+                       settings, progress=self.job.progress.record, phase=self.job.record_phase,
+                       workers=self.workers.value(), show_counts=True)
 
     def finished(self, result):
         path, datasets, count, issues = result
@@ -593,7 +608,6 @@ class FormatExportPage:
         self.source_fields.setRowVisible(self.classification_row, not detecting)
         yolo = target == "YOLO"
         self.yolo_area.setVisible(yolo)
-        self.yolo_options.thread_controls.setVisible(yolo)
         self.detection_parameters.setVisible(target in {"COCO", "VOC"})
         self.export_button.setText(f"导出 {target}" if detecting else "导出分类样本")
 
@@ -657,7 +671,8 @@ class FormatExportPage:
         if not destination:
             self.job.status.setText("请选择导出保存位置。")
             return
-        options = {"progress": self.job.progress.record}
+        options = {"progress": self.job.progress.record, "workers": self.yolo_options.export_threads.value(),
+                   "show_counts": True}
         completed = self.finished
         if target == "classification":
             dataset = self.classification.currentData()

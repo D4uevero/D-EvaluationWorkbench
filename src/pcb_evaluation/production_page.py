@@ -11,6 +11,7 @@ from .production import ProductionRuns, calculate_production_report
 from .qt_widgets import PathField, WorkProgress, button, card, fill_table, label, percentage, show_skipped_manifests, table
 from .review_panel import ReviewPanel
 from .tasks import TaskExecutor
+from .workbench_widgets import add_processing_threads
 
 
 ISSUE_NAMES = {"fp": "误检", "fn": "漏检", "wrong_class": "类别判错"}
@@ -30,6 +31,7 @@ class ProductionPage:
         self.directory = PathField("生产会话目录", "选择包含生产逐帧 JSON 和同名原图的目录")
         self.import_button = button("导入生产结果", self.start_import, "primary")
         controls.addWidget(self.directory, 1)
+        self.workers = add_processing_threads(controls, "production/processingThreads")
         controls.addWidget(self.import_button, alignment=Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(controls)
         self.run_warnings = label("", "taskStatus", wrap=True)
@@ -117,9 +119,11 @@ class ProductionPage:
         if self.pending is not None:
             return
         self.import_button.setEnabled(False)
+        self.workers.setEnabled(False)
         self.show_status("正在读取逐帧 JSON 和原图…")
         self.progress.begin()
-        future = self.executor.submit(self.store.import_directory, self.directory.input.text(), progress=self.progress.record)
+        future = self.executor.submit(self.store.import_directory, self.directory.input.text(),
+                                      progress=self.progress.record, workers=self.workers.value())
         self.pending = ("import", future, None)
         self.timer.start()
 
@@ -127,10 +131,12 @@ class ProductionPage:
         if self.pending is not None:
             return
         self.import_button.setEnabled(False)
+        self.workers.setEnabled(False)
         self.review.set_calculating(True)
         self.show_status("正在计算生产指标…")
         self.progress.begin()
-        future = self.executor.submit(calculate_production_report, self.store, run_id, progress=self.progress.record)
+        future = self.executor.submit(calculate_production_report, self.store, run_id,
+                                      progress=self.progress.record, workers=self.workers.value())
         self.pending = ("report", future, (run_id, self.review_revision))
         self.timer.start()
 
@@ -144,6 +150,7 @@ class ProductionPage:
         self.pending = None
         self.timer.stop()
         self.import_button.setEnabled(True)
+        self.workers.setEnabled(True)
         self.review.set_calculating(False)
         try:
             value = result.result()

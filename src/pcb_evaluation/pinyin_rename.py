@@ -132,14 +132,14 @@ class RenamePreview:
         return rows
 
 
-def prepare_pinyin_rename(dataset, current, *, cancel=None, progress=None):
+def prepare_pinyin_rename(dataset, current, *, cancel=None, progress=None, workers=4):
     try:
         from pypinyin import lazy_pinyin
     except ImportError as error:
         raise ValueError("缺少拼音转换组件，请运行 setup_environment.bat 更新依赖。") from error
 
     references = set()
-    scan = scan_labelme(dataset, cancel, progress=progress, workers=4, image_references=references)
+    scan = scan_labelme(dataset, cancel, progress=progress, workers=workers, image_references=references)
     root, image_root, annotation_root = dataset.directories()
     sources = []
     for sample in scan.samples:
@@ -207,10 +207,10 @@ def commit_rename(row, root):
         raise
 
 
-def apply_pinyin_rename(dataset, rows, log_dir, *, cancel=None, progress=None):
+def apply_pinyin_rename(dataset, rows, log_dir, *, cancel=None, progress=None, workers=4):
     ready = [row.source for row in rows if row.image and not row.reason]
     references = set()
-    scan = scan_labelme(dataset, cancel, workers=4, image_references=references)
+    scan = scan_labelme(dataset, cancel, workers=workers, image_references=references)
     root, image_root, annotation_root = dataset.directories()
     samples = {root / sample.image: sample for sample in scan.samples}
     image_keys = {path_key(image) for image in samples}

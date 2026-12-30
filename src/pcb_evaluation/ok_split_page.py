@@ -7,11 +7,10 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QDoubleSpinBox, QGridLa
 
 from .augmentation_options import AugmentationOptions
 from .dataset_splits import DATASET_SPLITS, DEFAULT_SPLIT_RATIOS, split_counts
-from .ok_samples import (
-    DEFAULT_SCAN_WORKERS, MAX_SCAN_WORKERS, SCAN_THREADS_KEY, export_split_directory, scan_ok_samples,
-)
+from .ok_samples import SCAN_THREADS_KEY, export_split_directory, scan_ok_samples
 from .qt_widgets import PathField, WorkProgress, button, card, label
 from .tasks import TaskExecutor
+from .workbench_widgets import add_processing_threads
 
 
 SPLIT_LABELS = ("训练集", "验证集", "测试集")
@@ -74,6 +73,8 @@ class OkSplitPage:
         layout.addWidget(ratios)
 
         actions = QHBoxLayout()
+        self.workers = add_processing_threads(actions, "okSplit/processingThreads", settings=self.settings,
+                                              fallback_key=SCAN_THREADS_KEY)
         self.scan_button = button("扫描并预览", self.start_scan)
         self.export_button = button("按比例导出", self.start_export, "primary")
         actions.addWidget(self.scan_button)
@@ -162,8 +163,7 @@ class OkSplitPage:
         self.exporting = exporting
         images = self.images.input.text().strip()
         labels = self.labels.input.text().strip() or None
-        workers = self.settings.value(SCAN_THREADS_KEY, DEFAULT_SCAN_WORKERS, type=int)
-        workers = max(1, min(MAX_SCAN_WORKERS, workers))
+        workers = self.workers.value()
         self.record("扫描", 0, None)
         if exporting:
             self.pending = self.executor.submit(
@@ -181,7 +181,7 @@ class OkSplitPage:
         self.timer.start()
 
     def set_inputs_enabled(self, enabled):
-        for widget in (self.images, self.labels, self.destination, self.augmentation_button, *self.ratio_inputs):
+        for widget in (self.images, self.labels, self.destination, self.workers, self.augmentation_button, *self.ratio_inputs):
             widget.setEnabled(enabled)
 
     def scanning(self, checked, total):

@@ -94,6 +94,7 @@ class WorkProgress(QWidget):
         layout.addWidget(self.caption)
         self.lock = Lock()
         self.latest = (0, None)
+        self.show_counts = False
         self.hide()
 
     def record(self, completed, total):
@@ -118,11 +119,14 @@ class WorkProgress(QWidget):
             value = min(100, max(0, completed * 100 // total)) if total else 100
             self.bar.setRange(0, 100)
             self.bar.setValue(value)
-            self.caption.setText(f"{value}%")
+            self.caption.setText(f"{completed:,} / {total:,} · {value}%" if self.show_counts else f"{value}%")
         return completed, total
 
     def complete(self):
-        self.record(1, 1)
+        _, total = self.snapshot()
+        if not self.show_counts or total is None:
+            total = 1
+        self.record(total, total)
         self.refresh()
         self.show()
 

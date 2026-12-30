@@ -16,12 +16,22 @@ def qt_app(tmp_path, monkeypatch):
     settings = QSettings(str(tmp_path / "preferences.ini"), QSettings.Format.IniFormat)
     from pcb_evaluation import (
         manual_confirmation_page, ok_crop_page, ok_samples_page, ok_split_page,
-        supplemental_data_page, training_split_page,
+        supplemental_data_page, training_split_page, workbench_widgets,
     )
     for page in (manual_confirmation_page, ok_crop_page, ok_samples_page, ok_split_page,
-                 supplemental_data_page, training_split_page):
+                 supplemental_data_page, training_split_page, workbench_widgets):
         monkeypatch.setattr(page, "QSettings", lambda *_: settings)
     return QApplication.instance() or QApplication([])
+
+
+def wait_for_candidate_preview(review, qt_app):
+    from time import monotonic, sleep
+
+    deadline = monotonic() + 5
+    while review.pending_preview is not None and monotonic() < deadline:
+        qt_app.processEvents()
+        sleep(0.01)
+    assert review.pending_preview is None
 
 
 def test_ok_distribution_summarizes_yolo_directories_and_configured_virtual_sources(tmp_path, qt_app):
@@ -306,10 +316,10 @@ def test_auxiliary_sample_cursor_and_remove_work_during_search(tmp_path, qt_app,
     release = Event()
     original_find = sample_search_page.find_samples
 
-    def slow_first_search(request, cancel=None, *, progress=None):
+    def slow_first_search(request, cancel=None, *, progress=None, workers):
         if request.names == initial:
             assert release.wait(5)
-        return original_find(request, cancel, progress=progress)
+        return original_find(request, cancel, progress=progress, workers=workers)
 
     monkeypatch.setattr(sample_search_page, "find_samples", slow_first_search)
     window = EvaluationWindow(Runs(tmp_path / "runs"))
@@ -778,15 +788,17 @@ def test_preprocessing_operation_buttons_show_only_the_selected_parameters(tmp_p
         assert page.minimum_area.isVisible()
         calls = []
 
-        def record_task(_title, worker, _finished, *args, **_options):
-            calls.append((worker, args))
+        def record_task(_title, worker, _finished, *args, **options):
+            calls.append((worker, args, options.get("workers")))
 
         monkeypatch.setattr(page.job, "start", record_task)
+        assert page.workers.value() == 4
+        page.workers.setValue(8)
         page.start_button.click()
-        assert calls[-1] == (cleanup_candidates, (dataset, "blank", 100))
+        assert calls[-1] == (cleanup_candidates, (dataset, "blank", 100), 8)
         page.operation.button(1).click()
         page.start_button.click()
-        assert calls[-1] == (preprocess_dataset, (dataset, page.destination.input.text(), "roi"))
+        assert calls[-1] == (preprocess_dataset, (dataset, page.destination.input.text(), "roi"), 8)
     finally:
         window.close()
 
@@ -834,9 +846,10 @@ def test_missing_json_check_uses_candidate_review_and_recycles_selected_images(t
         page.operation.button(5).click()
         review = page.candidate_review
         assert review.isVisible() and not page.details.isVisible()
-        assert review.results.rowCount() == 0 and not review.recycle_current.isEnabled()
+        assert review.model.rowCount() == 0 and not review.recycle_current.isEnabled()
         page.start_button.click()
         finish(page.job)
+        wait_for_candidate_preview(review, qt_app)
         assert [item.image for item in review.candidates] == ["first.png", "second.png"]
         assert "缺少配对 JSON" in review.file_info.text()
         assert review.preview.image.toImage().pixelColor(0, 0).name() == "#ff0000"
@@ -844,8 +857,9 @@ def test_missing_json_check_uses_candidate_review_and_recycles_selected_images(t
 
         review.select_all.click()
         assert review.selected_candidates() == review.candidates
-        review.results.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+        review.model.setData(review.model.index(1, 0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
         QTest.keyClick(review.results, Qt.Key.Key_D)
+        wait_for_candidate_preview(review, qt_app)
         assert review.current_candidate().image == "second.png"
         assert review.preview.image.toImage().pixelColor(0, 0).name() == "#0000ff"
         assert [item.image for item in review.selected_candidates()] == ["first.png"]
@@ -857,7 +871,7 @@ def test_missing_json_check_uses_candidate_review_and_recycles_selected_images(t
         assert review.selected_candidates() == review.candidates
         review.recycle_checked.click()
         finish(page.job)
-        assert recycled == ["second.png", "first.png"] and review.results.rowCount() == 0
+        assert recycled == ["second.png", "first.png"] and review.model.rowCount() == 0
 
         page.check_mode.setCurrentIndex(page.check_mode.findData("blank"))
         assert review.isVisible() and review.dataset is None and review.preview.image.isNull()
@@ -921,6 +935,7 @@ def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_pa
         page.start_button.click()
         finish(page.job)
         review = page.candidate_review
+        wait_for_candidate_preview(review, qt_app)
         assert review.isVisible() and not page.details.isVisible()
         assert review.current_candidate() == candidates[0]
         assert review.show_outline.isVisible()
@@ -928,17 +943,19 @@ def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_pa
         assert review.results.hasFocus()
         review.show_outline.click()
         assert not review.preview.overlays
-        review.results.setCurrentCell(1, 1)
+        review.results.setCurrentIndex(review.model.index(1, 1))
+        wait_for_candidate_preview(review, qt_app)
         assert review.show_outline.isHidden() and not review.preview.image.isNull()
-        review.results.setCurrentCell(0, 1)
+        review.results.setCurrentIndex(review.model.index(0, 1))
+        wait_for_candidate_preview(review, qt_app)
         assert review.show_outline.isVisible() and not review.preview.overlays
-        assert review.results.rowCount() == 4
+        assert review.model.rowCount() == 4
         assert not review.recycle_checked.isEnabled()
         review.select_all.click()
         assert review.selected_candidates() == tuple(candidates)
         review.select_all.click()
         assert review.selected_candidates() == ()
-        review.results.item(2, 0).setCheckState(Qt.CheckState.Checked)
+        review.model.setData(review.model.index(2, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
         assert review.select_all.checkState() == Qt.CheckState.PartiallyChecked
         review.results.setFocus()
         QTest.keyClick(review.results, Qt.Key.Key_A)
@@ -954,6 +971,7 @@ def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_pa
         QTest.keyClick(review.preview, Qt.Key.Key_A)
         QTest.keyClick(review.preview, Qt.Key.Key_A)
         assert review.current_candidate() == candidates[0]
+        wait_for_candidate_preview(review, qt_app)
 
         review.recycle_current.click()
         assert page.job.pending is None and recycled == []
@@ -973,8 +991,8 @@ def test_blank_review_previews_and_recycles_current_or_checked_candidates(tmp_pa
         assert review.current_candidate() == candidates[1]
         assert review.selected_candidates() == (candidates[1],)
         assert not review.recycle_current.isEnabled()
-        assert review.results.rowCount() == 3
-        assert "文件已变化" in review.results.item(2, 2).text()
+        assert review.model.rowCount() == 3
+        assert "文件已变化" in review.model.index(2, 2).data()
     finally:
         window.close()
 
@@ -1751,7 +1769,7 @@ def test_window_waits_for_active_dataset_scan_after_confirming_exit(tmp_path, qt
 
     started, stopping, finish = Event(), Event(), Event()
 
-    def scan(_directory, cancel, *, progress):
+    def scan(_directory, cancel, *, progress, workers):
         started.set()
         assert cancel.wait(5)
         stopping.set()

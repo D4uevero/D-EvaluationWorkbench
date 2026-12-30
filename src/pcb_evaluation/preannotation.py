@@ -11,6 +11,7 @@ from .dataset_processing import result_directory
 from .file_io import file_version, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .paths import allocate_image_name
+from .progress import data_worker_map
 from .tasks import check_cancelled
 from .training_export import copy_image, source_file
 from .xanylabeling import annotation_document, rectangle_shape
@@ -76,19 +77,22 @@ def result_shapes(result, size, task):
     return shapes
 
 
-def preannotate(dataset, weights, destination, settings, cancel=None, *, progress=None, model_factory=None):
+def preannotate(dataset, weights, destination, settings, cancel=None, *, progress=None, phase=None, workers=1,
+               model_factory=None):
     if (settings.task not in {"detect", "segment"} or not 1 <= settings.batch <= 32 or settings.size < 32
             or not 0 <= settings.confidence <= 1 or not 0 <= settings.iou <= 1):
         raise ValueError("预标注参数无效。")
     weights = Path(weights).resolve(strict=True)
     if not weights.is_file():
         raise ValueError("请选择可读取的本地模型权重。")
-    scan = scan_labelme(dataset, cancel)
+    scan = scan_labelme(dataset, cancel, progress=progress, workers=workers)
     missing = {row["file"] for row in scan.issues if row["type"] == "missing_annotation"}
     selected = [sample for sample in scan.samples if not sample.ambiguous and
                 (not settings.only_missing or sample.image in missing)]
     if not selected:
         raise ValueError("当前数据集没有符合条件的图片。")
+    if phase is not None:
+        phase("正在批量推理并生成 LabelMe 标注…")
     if model_factory is None:
         from ultralytics import YOLO
 
@@ -109,14 +113,55 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
         return outputs
 
     used, records, issues = set(), [], []
-    with result_directory(destination, "模型预标注", scan.root) as (stage, final):
+
+    def snapshot(sample):
+        path = source_file(scan.root, sample.image, IMAGE_SUFFIXES)
+        return path, file_version(path)
+
+    def plan(group, snapshots, predictions):
+        for sample, (source, version), prediction in zip(group, snapshots, predictions):
+            check_cancelled(cancel)
+            if prediction is None:
+                yield None
+                continue
+            with Image.open(source) as image:
+                size = image.size
+            try:
+                shapes = result_shapes(prediction, size, settings.task)
+            except (ValueError, TypeError, KeyError, IndexError) as error:
+                issues.append(f"{sample.image}：{error}")
+                yield None
+                continue
+            relative = allocate_image_name(Path(sample.image), used)
+            yield sample, source, version, size, shapes, relative
+
+    with (
+        result_directory(destination, "模型预标注", scan.root) as (stage, final),
+        data_worker_map(workers, cancel=cancel) as process,
+    ):
+        def publish(entry):
+            if entry is None:
+                return None
+            sample, source, version, size, shapes, relative = entry
+            check_cancelled(cancel)
+            output = stage / "data" / relative
+            output.parent.mkdir(parents=True, exist_ok=True)
+            copy_image(source, output)
+            if file_version(source) != version:
+                raise ValueError(f"推理期间原图已变化：{source}")
+            document = annotation_document(output.name, size, shapes)
+            origin = sample.origin or str(source)
+            document.update(pcb_preannotation_pending=True, pcb_origin_image=origin)
+            write_json(output.with_suffix(".json"), document)
+            return {"image": relative.as_posix(), "origin_image": origin, "shapes": len(shapes)}
+
         if progress:
             progress(0, len(selected))
         for start in range(0, len(selected), settings.batch):
             check_cancelled(cancel)
             group = selected[start:start + settings.batch]
-            paths = [source_file(scan.root, sample.image, IMAGE_SUFFIXES) for sample in group]
-            versions = [file_version(path) for path in paths]
+            snapshots = list(process(snapshot, group))
+            paths = [path for path, _ in snapshots]
             try:
                 predictions = predict(paths)
             except Exception:
@@ -128,30 +173,11 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
                     except Exception as error:
                         predictions.append(None)
                         issues.append(f"{path}：{error}")
-            for index, (sample, source, version, prediction) in enumerate(zip(group, paths, versions, predictions), 1):
-                check_cancelled(cancel)
+            for index, record in enumerate(process(publish, plan(group, snapshots, predictions)), 1):
+                if record is not None:
+                    records.append(record)
                 if progress:
                     progress(start + index, len(selected))
-                if prediction is None:
-                    continue
-                with Image.open(source) as image:
-                    size = image.size
-                try:
-                    shapes = result_shapes(prediction, size, settings.task)
-                except (ValueError, TypeError, KeyError, IndexError) as error:
-                    issues.append(f"{sample.image}：{error}")
-                    continue
-                relative = allocate_image_name(Path(sample.image), used)
-                output = stage / "data" / relative
-                output.parent.mkdir(parents=True, exist_ok=True)
-                copy_image(source, output)
-                if file_version(source) != version:
-                    raise ValueError(f"推理期间原图已变化：{source}")
-                document = annotation_document(output.name, size, shapes)
-                origin = sample.origin or str(source)
-                document.update(pcb_preannotation_pending=True, pcb_origin_image=origin)
-                write_json(output.with_suffix(".json"), document)
-                records.append({"image": relative.as_posix(), "origin_image": origin, "shapes": len(shapes)})
         if not records:
             raise ValueError("没有生成预标注。\n" + "\n".join(issues[:8]))
         check_cancelled(cancel)

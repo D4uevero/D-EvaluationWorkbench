@@ -13,7 +13,7 @@ from .dataset_xlsx import write_dataset_xlsx
 from .file_io import read_json, write_json
 from .qt_widgets import WorkProgress, button, card, fill_table, label, table
 from .tasks import TaskExecutor
-from .workbench_widgets import DatasetSourceField
+from .workbench_widgets import DatasetSourceField, add_processing_threads
 
 
 ISSUE_NAMES = {
@@ -56,6 +56,7 @@ class DatasetStatsPage:
         self.excel_button = button("导出 Excel", self.export_excel)
         self.export_button.setEnabled(False)
         self.excel_button.setEnabled(False)
+        self.workers = add_processing_threads(controls, "datasetStats/scanThreads", caption="扫描线程")
         controls.addWidget(self.scan_button)
         controls.addStretch()
         controls.addWidget(self.export_button)
@@ -143,10 +144,12 @@ class DatasetStatsPage:
         self.started = True
         self.display_report(None)
         self.data_source.setEnabled(False)
+        self.workers.setEnabled(False)
         self.scan_button.setEnabled(False)
         self.status.setText("正在扫描图片和标注 JSON…")
         self.progress.begin()
-        self.pending = self.executor.submit(scan_dataset, source, self.cancel, progress=self.progress.record)
+        self.pending = self.executor.submit(scan_dataset, source, self.cancel, progress=self.progress.record,
+                                            workers=self.workers.value())
         self.timer.start()
 
     def finish_scan(self):
@@ -156,6 +159,7 @@ class DatasetStatsPage:
         result, self.pending = self.pending, None
         self.timer.stop()
         self.data_source.setEnabled(True)
+        self.workers.setEnabled(True)
         self.update_scan_button()
         try:
             report = result.result()

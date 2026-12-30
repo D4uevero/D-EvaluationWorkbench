@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QMessageBox, QVBox
 
 from .evaluation_feedback import FINDINGS, prepare_feedback_batch
 from .qt_widgets import PathField, button, fill_table, table
-from .workbench_widgets import WorkbenchTask
+from .workbench_widgets import WorkbenchTask, add_processing_threads
 
 
 class FeedbackPage:
@@ -25,6 +25,7 @@ class FeedbackPage:
         box.addWidget(self.items, 1)
         actions = QHBoxLayout()
         actions.addWidget(button("全选", self.items.selectAll))
+        self.workers = add_processing_threads(actions, "evaluationFeedback/processingThreads")
         actions.addWidget(button("确认所选并生成补充批次…", self.prepare, "primary"))
         self.review_button = button("浏览批次并补标", self.open_result)
         self.next_button = button("交给增量划分…", self.open_incremental)
@@ -64,7 +65,7 @@ class FeedbackPage:
         ) == QMessageBox.StandardButton.Yes:
             self.job.start("正在生成补充批次…", prepare_feedback_batch, self.finished,
                            [record for group in selected for record in group], output,
-                           progress=self.job.progress.record)
+                           progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def finished(self, result):
         self.result, records, errors = result

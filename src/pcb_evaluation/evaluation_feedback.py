@@ -10,7 +10,7 @@ from .dataset_processing import result_directory
 from .file_io import file_version, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .paths import allocate_image_name
-from .progress import measured
+from .progress import data_worker_map, measured
 from .tasks import check_cancelled
 from .training_export import CLASS_IDS, copy_image, source_file
 from .training_transforms import coarse_label, parse_rectangles
@@ -77,15 +77,17 @@ def test_split_feedback(report, result, directory, selected):
              ], "normalized": True} for item in selected]
 
 
-def prepare_feedback_batch(records, destination, cancel=None, *, progress=None):
+def prepare_feedback_batch(records, destination, cancel=None, *, progress=None, workers=1):
     groups = {}
     for record in records:
         groups.setdefault((record["root"], record["image"]), []).append(record)
     used = set()
     output_records, errors = [], []
     with result_directory(destination, "评估补充数据", *(root for root, _ in groups)) as (stage, final):
-        for (root, relative), findings in measured(groups.items(), progress, total=len(groups)):
+        def inspect(entry):
+            (root, relative), findings = entry
             check_cancelled(cancel)
+            reserve_name = False
             try:
                 root = Path(root).resolve()
                 source = source_file(root, relative, IMAGE_SUFFIXES)
@@ -103,13 +105,12 @@ def prepare_feedback_batch(records, destination, cancel=None, *, progress=None):
                 with Image.open(source) as image:
                     size = image.size
                 current_truth = next((row for row in reversed(findings) if row.get("truth") is not None), None)
-                name = allocate_image_name(Path(relative), used)
-                output = stage / "data" / name
+                reserve_name = True
                 raw = None
                 if current_truth is not None:
                     width, height = size
                     scale = (width, height, width, height) if current_truth.get("normalized") else (1, 1, 1, 1)
-                    raw = annotation_document(output.name, size, [
+                    raw = annotation_document(source.name, size, [
                         rectangle_shape(box["label"], [value * axis for value, axis in zip(box["xyxy"], scale)])
                         for box in current_truth["truth"]
                     ])
@@ -145,13 +146,26 @@ def prepare_feedback_batch(records, destination, cancel=None, *, progress=None):
                             pass
                     if raw is None:
                         drafts = {row["box"]: row["draft_shape"] for row in findings if row.get("draft_shape")}
-                        raw = annotation_document(output.name, size, list(drafts.values()))
+                        raw = annotation_document(source.name, size, list(drafts.values()))
                         raw["pcb_preannotation_pending"] = True
                 if any(coarse_label(shape["label"]) not in CLASS_IDS for shape in raw["shapes"]):
                     raw["pcb_preannotation_pending"] = True
             except (OSError, ValueError, TypeError, Image.DecompressionBombError) as error:
-                errors.append(f"{relative}：{error}")
-                continue
+                return relative, reserve_name, None, f"{relative}：{error}"
+            return relative, reserve_name, (source, version, raw, findings), None
+
+        def destinations(inspected):
+            for relative, reserve_name, item, error in inspected:
+                name = allocate_image_name(Path(relative), used) if reserve_name else None
+                yield name, item, error
+
+        def publish(entry):
+            name, item, error = entry
+            if error is not None:
+                return None, error
+            check_cancelled(cancel)
+            source, version, raw, findings = item
+            output = stage / "data" / name
             output.parent.mkdir(parents=True, exist_ok=True)
             copy_image(source, output)
             if file_version(source) != version:
@@ -161,8 +175,16 @@ def prepare_feedback_batch(records, destination, cancel=None, *, progress=None):
                                                      "pcb_feedback": list(dict.fromkeys(
                                                          f"{FINDINGS[row['kind']]} {row['label']}" for row in findings
                                                      ))})
-            output_records.append({"image": name.as_posix(), "origin_image": str(source), "findings": findings,
-                                   "needs_review": bool(raw.get("pcb_preannotation_pending"))})
+            return {"image": name.as_posix(), "origin_image": str(source), "findings": findings,
+                    "needs_review": bool(raw.get("pcb_preannotation_pending"))}, None
+
+        with data_worker_map(workers, cancel=cancel) as process:
+            results = process(publish, destinations(process(inspect, groups.items())))
+            for record, error in measured(results, progress, total=len(groups)):
+                if error is not None:
+                    errors.append(error)
+                else:
+                    output_records.append(record)
         if not output_records:
             raise ValueError("没有可加入补充批次的图片。\n" + "\n".join(errors[:10]))
         check_cancelled(cancel)

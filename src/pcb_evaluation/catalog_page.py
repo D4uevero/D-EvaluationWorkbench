@@ -25,7 +25,7 @@ from .pinyin_rename_dialog import PinyinRenameDialog, show_pinyin_result
 from .qt_widgets import button, fill_table, image_shortcuts, label, table
 from .training_export import source_file
 from .xanylabeling import annotation_document, paired_image
-from .workbench_widgets import DatasetPicker, WorkbenchTask, choose_dataset
+from .workbench_widgets import DatasetPicker, WorkbenchTask, add_processing_threads, choose_dataset
 
 
 class ImageFileList(QStringListModel):
@@ -182,6 +182,7 @@ class CatalogPage:
         filters.addWidget(self.category, 1)
         filters.addWidget(button("重置", self.reset_filters))
         filters.addWidget(self.issue_button)
+        self.workers = add_processing_threads(filters, "catalog/scanThreads", caption="扫描线程")
         content.addLayout(filters)
         self.category.currentIndexChanged.connect(self.filter)
         self.search.textChanged.connect(self.filter)
@@ -401,7 +402,7 @@ class CatalogPage:
         self.statistics.setEnabled(False)
         self.job.start("正在扫描图片与 JSON…", scan_labelme,
                        lambda result: self.scanned_dataset(dataset, result, selected_image), dataset,
-                       progress=self.job.progress.record, workers=4)
+                       progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def scanned_dataset(self, dataset, result, selected_image=None):
         if self.picker.currentData() != dataset:
@@ -435,7 +436,7 @@ class CatalogPage:
         previous_status = self.job.status.text()
         self.job.start("正在检查拼音改名范围…", prepare_pinyin_rename,
                        lambda preview: self.confirm_pinyin_rename(dataset, preview, previous_status), dataset, current,
-                       progress=self.job.progress.record)
+                       progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def confirm_pinyin_rename(self, dataset, preview, previous_status):
         self.job.progress.hide()
@@ -449,7 +450,7 @@ class CatalogPage:
         log_dir = self.controller.catalog.path.parent / "rename-logs"
         self.job.start("正在应用拼音改名…", apply_pinyin_rename,
                        lambda result: self.pinyin_rename_finished(dataset, preview, result), dataset, dialog.rows, log_dir,
-                       progress=self.job.progress.record)
+                       progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def pinyin_rename_finished(self, dataset, preview, result):
         rows, log, log_error = result

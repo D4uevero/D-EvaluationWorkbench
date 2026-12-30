@@ -4,18 +4,37 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSettings, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLineEdit, QMessageBox,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLineEdit, QMessageBox, QSpinBox,
     QStyle, QStyleOptionComboBox, QVBoxLayout, QWidget,
 )
 
 from .dataset_catalog import Dataset
+from .progress import DEFAULT_DATA_WORKERS, MAX_DATA_WORKERS
 from .qt_widgets import PathField, WorkProgress, button, label
 from .tasks import TaskExecutor
 
 
 DATASET_SOURCE_HINT = "选择已登记数据集或导入数据目录"
+
+
+def add_processing_threads(layout, key, *, caption="处理线程", settings=None, fallback_key=None):
+    if settings is None:
+        settings = QSettings("PCB", "Model Evaluation")
+    threads = QSpinBox()
+    threads.setAccessibleName(caption)
+    threads.setRange(1, MAX_DATA_WORKERS)
+    threads.setMaximumWidth(110)
+    threads.setKeyboardTracking(False)
+    default = settings.value(fallback_key, DEFAULT_DATA_WORKERS, type=int) if fallback_key else DEFAULT_DATA_WORKERS
+    threads.setValue(settings.value(key, default, type=int))
+    threads.valueChanged.connect(lambda value: settings.setValue(key, value))
+    title = label(caption, "fieldLabel")
+    title.setBuddy(threads)
+    layout.addWidget(title)
+    layout.addWidget(threads)
+    return threads
 
 
 def choose_dataset(parent, *, title="导入数据集"):
@@ -269,7 +288,7 @@ class WorkbenchTask:
         layout.addWidget(self.progress)
         row = QHBoxLayout()
         self.status = label("", "muted", wrap=True)
-        self.stop = button("取消任务", self.cancel.set)
+        self.stop = button("取消任务", self.request_cancel)
         self.stop.hide()
         row.addWidget(self.status, 1)
         row.addWidget(self.stop)
@@ -279,13 +298,15 @@ class WorkbenchTask:
         self.timer = QTimer(layout.parentWidget(), interval=100)
         self.timer.timeout.connect(self.poll)
 
-    def start(self, title, action, finished, *args, failed=None, lock_controls=True, **options):
+    def start(self, title, action, finished, *args, failed=None, lock_controls=True, show_counts=False, **options):
         if self.pending is not None:
             return
         self.cancel.clear()
         self.phase = title
         self.status.setText(title)
+        self.progress.show_counts = show_counts
         self.progress.begin()
+        self.stop.setEnabled(True)
         self.stop.show()
         self.locked_controls = self.controls if lock_controls else None
         if self.locked_controls is not None:
@@ -298,6 +319,11 @@ class WorkbenchTask:
     def record_phase(self, phase):
         self.phase = phase
         self.progress.record(0, None)
+
+    def request_cancel(self):
+        self.cancel.set()
+        self.stop.setEnabled(False)
+        self.status.setText("正在取消任务，等待当前处理结束…")
 
     def poll(self):
         if not self.pending.done():

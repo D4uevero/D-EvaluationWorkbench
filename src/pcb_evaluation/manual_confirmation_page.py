@@ -10,15 +10,16 @@ from threading import Event
 from PIL.Image import DecompressionBombError
 from PySide6.QtCore import QFile, QSettings, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLineEdit
+from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QLineEdit
 
 from .file_io import file_version
 from .grid import IMAGE_SUFFIXES
 from .ok_samples import ensure_direct_path, image_directories
 from .tasks import TaskExecutor, check_cancelled
 from .preview import preview_frame
-from .progress import measured
+from .progress import data_worker_map, measured
 from .qt_widgets import ImagePreview, PathField, WorkProgress, button, card, label
+from .workbench_widgets import add_processing_threads
 
 
 SESSION_KEY = "manual_confirmation/session"
@@ -29,7 +30,7 @@ def name_order(name):
     return name.casefold(), name
 
 
-def scan_confirmation_images(entered, target, cancel, progress):
+def scan_confirmation_images(entered, target, cancel, progress, *, workers=1):
     source = Path(entered).expanduser().resolve(strict=True)
     if not source.is_dir():
         raise ValueError("请选择一个图片目录。")
@@ -38,10 +39,14 @@ def scan_confirmation_images(entered, target, cancel, progress):
     for folder, names in image_directories(source, cancel, excluded):
         candidates.extend(folder / name for name in names if Path(name).suffix.lower() in IMAGE_SUFFIXES)
     images = []
-    for path in measured(candidates, progress):
+    def inspect(path):
         check_cancelled(cancel)
-        if not path.is_symlink() and path.is_file():
-            images.append(path)
+        return path if not path.is_symlink() and path.is_file() else None
+
+    with data_worker_map(workers, cancel=cancel) as process:
+        for path in measured(process(inspect, candidates), progress, total=len(candidates)):
+            if path is not None:
+                images.append(path)
     images.sort(key=lambda path: name_order(path.relative_to(source).as_posix()))
     return source, images
 
@@ -104,10 +109,18 @@ class ManualConfirmationPage:
         self.load_button = button("加载图片", self.load_images)
         inputs.addWidget(self.source, 1)
         inputs.addWidget(self.destination, 1)
-        inputs.addWidget(self.load_button, alignment=Qt.AlignmentFlag.AlignBottom)
         folder_layout.addLayout(inputs)
+
+        scan_row = QGridLayout()
+        scan_row.setColumnStretch(0, 1)
         self.progress = WorkProgress("图片扫描进度")
-        folder_layout.addWidget(self.progress)
+        scan_row.addWidget(self.progress, 0, 0)
+        scan_actions = QHBoxLayout()
+        key = "okCollection/scanThreads" if collect else "okConfirmation/scanThreads"
+        self.workers = add_processing_threads(scan_actions, key, caption="扫描线程", settings=self.settings)
+        scan_actions.addWidget(self.load_button)
+        scan_row.addLayout(scan_actions, 0, 1)
+        folder_layout.addLayout(scan_row)
         layout.addWidget(folders)
 
         panel, panel_layout = card()
@@ -183,11 +196,12 @@ class ManualConfirmationPage:
             return
         self.source.setEnabled(False)
         self.destination.setEnabled(False)
+        self.workers.setEnabled(False)
         self.load_button.setEnabled(False)
         self.progress.begin()
         self.preview.reset("正在扫描图片…")
         self.pending_scan = self.executor.submit(scan_confirmation_images, entered, self.destination.input.text().strip(),
-                                                 self.cancel, progress=self.progress.record)
+                                                 self.cancel, workers=self.workers.value(), progress=self.progress.record)
         self.timer.start()
 
     def finish_scan(self):
@@ -198,6 +212,7 @@ class ManualConfirmationPage:
         self.timer.stop()
         self.source.setEnabled(True)
         self.destination.setEnabled(True)
+        self.workers.setEnabled(True)
         self.load_button.setEnabled(True)
         try:
             source, self.images = future.result()

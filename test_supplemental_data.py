@@ -52,7 +52,7 @@ class SupplementalDataTests(unittest.TestCase):
             batch, images, *_ = scan_source(source, root / "work")
             self.assertEqual(batch.add(images, destination=output), 2)
             self.assertEqual({path.name for path in output.iterdir()}, {"board.png", "board_2.png"})
-            self.assertEqual(batch.crop_pending(), (2, ()))
+            self.assertEqual(batch.crop_pending(workers=4), (2, ()))
             crops = output / "裁片"
             self.assertEqual(len(tuple(output.glob("*.png"))), 2)
             self.assertEqual(len(tuple(crops.glob("*.png"))), 12)

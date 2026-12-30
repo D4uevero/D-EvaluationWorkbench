@@ -1145,6 +1145,9 @@ def show_main_window(app, window):
 
 
 def main():
+    import cv2
+
+    cv2.setNumThreads(1)
     app = create_application(sys.argv)
     root = default_run_dir()
     configure_runtime(root)

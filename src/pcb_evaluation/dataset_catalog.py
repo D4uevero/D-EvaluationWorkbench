@@ -179,8 +179,11 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
             check_cancelled(cancel)
             subfolders[:] = sorted(name for name in subfolders
                                    if not getattr(Path(parent) / name, "is_junction", lambda: False)())
-            paths.extend(Path(parent) / name for name in sorted(names) if Path(name).suffix.lower() in suffixes
-                         and not (Path(parent) / name).is_symlink())
+            for name in sorted(names):
+                check_cancelled(cancel)
+                path = Path(parent) / name
+                if path.suffix.lower() in suffixes and not path.is_symlink():
+                    paths.append(path)
         return paths
 
     if members is None:
@@ -200,6 +203,7 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
         by_path[str(path).casefold()].append(path)
 
     for path in images:
+        check_cancelled(cancel)
         add_image(path)
     associated = set()
     annotation_matches = defaultdict(list)
@@ -218,7 +222,7 @@ def scan_labelme(directory, cancel=None, *, progress=None, workers=1, image_refe
     total = len(images) + len(annotations)
     if progress is not None:
         progress(0, total)
-    with data_worker_map(workers) as process:
+    with data_worker_map(workers, cancel=cancel) as process:
         for path, raw, error in measured(process(read, annotations), progress, total=total):
             check_cancelled(cancel)
             if is_workbench_record(raw):

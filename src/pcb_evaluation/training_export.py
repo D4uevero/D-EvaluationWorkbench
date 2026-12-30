@@ -402,7 +402,7 @@ def plan_augmented_split(directory, augmentation, split, cancel=None, *, progres
     names = [allocate_image_name(Path(entry.image), used[""]) for entry in entries]
     if on_phase is not None:
         on_phase("核对原图和标注并生成划分清单")
-    with data_worker_map(workers) as process:
+    with data_worker_map(workers, cancel=cancel) as process:
         originals = read_samples(source, {source: source}, entries, names, False, cancel, progress, process,
                                  load_pixels=False)
     pool = []
@@ -624,7 +624,7 @@ def export_yolo(plan, destination, settings=YoloExportSettings(), cancel=None, *
         reports = []
         provenance = {}
         try:
-            with data_worker_map(workers) as process:
+            with data_worker_map(workers, cancel=cancel) as process:
                 if previous is not None:
                     begin("核对已有导出的数据划分")
                     reused, provenance["reused_export"] = load_reused_samples(previous, plan, cancel)

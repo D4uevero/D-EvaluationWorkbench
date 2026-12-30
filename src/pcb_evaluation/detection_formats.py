@@ -76,14 +76,7 @@ def export_detection_format(source, entries, destination, target, cancel=None, *
 
         used = {"": set()} if augmented_plan else {split: set() for split in DATASET_SPLITS}
         names = [allocate_image_name(Path(entry.image), used[entry.split]) for entry in selected]
-        with data_worker_map(workers) as process:
-            samples = read_samples(source, roots, selected, names, False, cancel, progress, process, load_pixels=False)
-            if augmented_plan:
-                jobs = augmentation_jobs(samples, used, augmented_plan.augmentation, ("",), cancel)
-                samples = augment_samples(samples, stage.parent / "augmented", jobs, cancel, progress, process)
-                samples = apply_augmented_plan(samples, augmented_plan, cancel)
-
-        for sample in measured(samples, progress, total=len(samples)):
+        def publish(sample):
             check_cancelled(cancel)
             entry, root, size = sample.entry, sample.source_root, sample.size
             with sample_errors(root / entry.image):
@@ -94,35 +87,47 @@ def export_detection_format(source, entries, destination, target, cancel=None, *
                         depth = len(image.getbands())
                 boxes = sample.boxes
                 original_labels = sorted({box.label for box in boxes})
-                if full_labels:
-                    categories.update(original_labels)
-                else:
+                if not full_labels:
                     boxes = [replace(box, label=coarse_label(box.label)) for box in boxes]
-                    unknown = {box.label for box in boxes} - categories
+                    unknown = {box.label for box in boxes}.difference(CLASSES)
                     if unknown:
                         raise ValueError(f"未知检测大类：{', '.join(sorted(unknown))}")
                 output = Path(entry.split) / sample.name
                 image_path = stage / "images" / output
                 image_path.parent.mkdir(parents=True, exist_ok=True)
                 copy_image(sample.image, image_path)
-                records.append((entry, output, size, depth, boxes))
-                manifest.append({"split": entry.split, "image": f"images/{output.as_posix()}",
-                                 "source_image": str(path), "source_annotation": entry.annotation,
-                                 "origin_image": entry.origin or str(path), "full_labels": original_labels,
-                                 "operations": sample.operations})
+                if target == "VOC":
+                    write_voc((stage / "labels" / output).with_suffix(".xml"),
+                              sample.name.as_posix(), size, depth, boxes)
+                return (entry, output, size, boxes), {
+                    "split": entry.split, "image": f"images/{output.as_posix()}",
+                    "source_image": str(path), "source_annotation": entry.annotation,
+                    "origin_image": entry.origin or str(path), "full_labels": original_labels,
+                    "operations": sample.operations,
+                }
+
+        with data_worker_map(workers, cancel=cancel) as process:
+            samples = read_samples(source, roots, selected, names, False, cancel, progress, process, load_pixels=False)
+            if augmented_plan:
+                jobs = augmentation_jobs(samples, used, augmented_plan.augmentation, ("",), cancel)
+                samples = augment_samples(samples, stage.parent / "augmented", jobs, cancel, progress, process)
+                samples = apply_augmented_plan(samples, augmented_plan, cancel)
+            for record, item in measured(process(publish, samples), progress, total=len(samples)):
+                if full_labels:
+                    categories.update(item["full_labels"])
+                if target == "COCO":
+                    records.append(record)
+                manifest.append(item)
 
         names = sorted(categories, key=lambda name: (name.casefold(), name)) if full_labels else CLASSES
         ids = {name: index for index, name in enumerate(names, 1)}
-        for entry, output, size, depth, boxes in records:
+        for entry, output, size, boxes in records:
             check_cancelled(cancel)
             relative = Path(*output.parts[1:]).as_posix()
-            if target == "VOC":
-                write_voc((stage / "labels" / output).with_suffix(".xml"), relative, size, depth, boxes)
-            else:
-                images, annotations = (partitions[entry.split][key] for key in ("images", "annotations"))
-                image_id = len(images) + 1
-                images.append({"id": image_id, "file_name": relative, "width": size[0], "height": size[1]})
-                annotations.extend(coco_boxes(boxes, image_id, ids, len(annotations) + 1))
+            images, annotations = (partitions[entry.split][key] for key in ("images", "annotations"))
+            image_id = len(images) + 1
+            images.append({"id": image_id, "file_name": relative, "width": size[0], "height": size[1]})
+            annotations.extend(coco_boxes(boxes, image_id, ids, len(annotations) + 1))
 
         mapping = [{"id": ids[name], "name": name, **({"yolo_id": ids[name] - 1} if not full_labels else {})}
                    for name in names]
@@ -159,22 +164,26 @@ def load_roi_dataset(directory):
     return Dataset.from_paths(root, f"{root.parent.name} / {root.name}", kind="classification")
 
 
-def export_classification(dataset: Dataset, destination, cancel=None, *, progress=None):
+def export_classification(dataset: Dataset, destination, cancel=None, *, progress=None, workers=1):
     root = Path(dataset.root).resolve()
     if dataset.kind != "classification":
         raise ValueError("请选择 ROI 裁剪生成的分类数据集。")
     result = read_roi_result(root)
-    samples = result["samples"]
+    samples = [(Path(sample["image"]).relative_to(root.name), sample) for sample in result["samples"]]
     with result_directory(destination, "分类样本", root) as (stage, final):
-        manifest = []
-        for sample in measured(samples, progress, total=len(samples)):
+        def copy_sample(relative):
             check_cancelled(cancel)
-            relative = Path(sample["image"]).relative_to(root.name)
             path = source_file(root, relative, IMAGE_SUFFIXES)
             target = stage / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             copy_image(path, target)
-            manifest.append({**sample, "image": relative.as_posix()})
+
+        paths = dict.fromkeys(relative for relative, _ in samples)
+        with data_worker_map(workers, cancel=cancel) as process:
+            for _ in measured(process(copy_sample, paths), progress, total=len(paths)):
+                pass
+        check_cancelled(cancel)
+        manifest = [{**sample, "image": relative.as_posix()} for relative, sample in samples]
         write_json(stage / "result_manifest.json", {**result, "workbench_result": "classification",
                                                   "samples": manifest})
     return final

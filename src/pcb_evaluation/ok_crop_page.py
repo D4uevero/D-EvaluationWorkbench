@@ -8,9 +8,10 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QMessageBox
 
 from .ok_crop import crop_ok_directory
-from .ok_samples import DEFAULT_SCAN_WORKERS, MAX_SCAN_WORKERS, SCAN_THREADS_KEY
+from .ok_samples import SCAN_THREADS_KEY
 from .qt_widgets import PathField, WorkProgress, button, card, label
 from .tasks import TaskExecutor
+from .workbench_widgets import add_processing_threads
 
 
 class OkCropPage:
@@ -35,6 +36,8 @@ class OkCropPage:
         layout.addWidget(frame)
 
         actions = QHBoxLayout()
+        self.workers = add_processing_threads(actions, "okCrop/processingThreads", settings=self.settings,
+                                              fallback_key=SCAN_THREADS_KEY)
         self.start_button = button("开始裁剪", self.start, "primary")
         self.cancel_button = button("取消裁剪", self.stop)
         self.open_button = button("打开输出目录", self.open_output)
@@ -67,6 +70,7 @@ class OkCropPage:
         ready = self.pending is None
         self.images.setEnabled(ready)
         self.destination.setEnabled(ready)
+        self.workers.setEnabled(ready)
         self.start_button.setEnabled(ready and bool(self.images.input.text().strip())
                                      and bool(self.destination.input.text().strip()))
         self.cancel_button.setEnabled(not ready and not self.cancel.is_set())
@@ -81,10 +85,8 @@ class OkCropPage:
         self.phase = "扫描"
         self.progress.begin()
         self.status.setText("正在扫描 OK 样本…")
-        workers = self.settings.value(SCAN_THREADS_KEY, DEFAULT_SCAN_WORKERS, type=int)
-        workers = max(1, min(MAX_SCAN_WORKERS, workers))
         self.pending = self.executor.submit(crop_ok_directory, self.images.input.text().strip(),
-                                            self.destination.input.text().strip(), self.cancel, workers=workers,
+                                            self.destination.input.text().strip(), self.cancel, workers=self.workers.value(),
                                             scanning=self.scanning, cropping=self.cropping)
         self.update_actions()
         self.timer.start()

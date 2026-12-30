@@ -18,7 +18,7 @@ from .sample_search import (
     verify_file,
 )
 from .tasks import TaskExecutor
-from .workbench_widgets import WorkbenchTask
+from .workbench_widgets import WorkbenchTask, add_processing_threads
 
 
 ANNOTATION_PREVIEW_BYTES = 128 * 1024
@@ -170,6 +170,7 @@ class SampleSearchPage:
         options.addWidget(self.mode)
         options.addWidget(self.augment)
         options.addStretch()
+        self.workers = add_processing_threads(options, "sampleSearch/processingThreads")
         filter_layout.addLayout(options)
 
         query = QHBoxLayout()
@@ -332,7 +333,7 @@ class SampleSearchPage:
         self.show_results(None)
         self.job.start("正在查找样本…", find_samples, self.finish_query, request,
                        failed=lambda _error: self.finish_query(), lock_controls=False,
-                       progress=self.job.progress.record)
+                       progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def finish_query(self, result=None):
         request, self.search_request = self.search_request, None
@@ -516,7 +517,8 @@ class SampleSearchPage:
         )
         if destination:
             self.job.start("正在校验和导出样本…", export_samples, self.export_finished,
-                           self.result, selected, Path(destination), progress=self.job.progress.record)
+                           self.result, selected, Path(destination), progress=self.job.progress.record,
+                           workers=self.workers.value(), show_counts=True)
 
     def export_finished(self, result):
         summary = f"已导出 {result.completed:,} 条样本"
@@ -551,7 +553,8 @@ class SampleSearchPage:
         dialog.setDetailedText("\n".join(item.path.as_posix() for sample in eligible for item in sample.files))
         if dialog.exec() == QMessageBox.StandardButton.Yes:
             self.job.start("正在校验和回收样本…", recycle_samples, self.recycle_finished,
-                           self.result, selected, progress=self.job.progress.record)
+                           self.result, selected, progress=self.job.progress.record,
+                           workers=self.workers.value(), show_counts=True)
 
     def recycle_finished(self, result):
         request = self.result.request
@@ -564,7 +567,7 @@ class SampleSearchPage:
         summary = self.report_batch(summary, result.issues)
         if result.recycled:
             self.job.start("正在刷新查询结果…", find_samples, lambda found: self.search_finished(found, summary),
-                           request, progress=self.job.progress.record)
+                           request, progress=self.job.progress.record, workers=self.workers.value(), show_counts=True)
 
     def report_batch(self, summary, issues):
         if issues:

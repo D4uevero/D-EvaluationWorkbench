@@ -4,7 +4,7 @@ from PySide6.QtWidgets import QFileDialog, QHBoxLayout
 
 from .ok_distribution import OkDistributionRow, scan_ok_distribution
 from .qt_widgets import PathField, button, card, fill_table, label, table
-from .workbench_widgets import WorkbenchTask
+from .workbench_widgets import WorkbenchTask, add_processing_threads
 
 
 SPLIT_LABELS = {"train": "训练集", "val": "验证集", "test": "测试集", "total": "合计"}
@@ -19,6 +19,7 @@ class OkDistributionPage:
         row = QHBoxLayout()
         row.addWidget(self.source, 1)
         row.addWidget(button("选择 YAML…", self.browse_config))
+        self.workers = add_processing_threads(row, "okDistribution/scanThreads", caption="扫描线程")
         row.addWidget(self.start_button)
         filters.addLayout(row)
         layout.addWidget(controls)
@@ -51,7 +52,8 @@ class OkDistributionPage:
             return
         self.summary.setRowCount(0)
         self.job.start("正在查找训练数据目录…", scan_ok_distribution, self.show_result, location,
-                       progress=self.job.progress.record, on_phase=self.job.record_phase)
+                       progress=self.job.progress.record, on_phase=self.job.record_phase,
+                       workers=self.workers.value(), show_counts=True)
 
     def show_result(self, rows):
         total = OkDistributionRow("total", sum(row.images for row in rows), sum(row.originals for row in rows),

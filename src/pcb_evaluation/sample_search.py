@@ -15,6 +15,7 @@ from .dataset_splits import DATASET_SPLITS
 from .file_io import is_link, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .ok_samples import SampleFile, ensure_direct_path, image_directories, recycle_file, stamp
+from .progress import DEFAULT_DATA_WORKERS, data_worker_map, measured
 from .tasks import check_cancelled
 from .yolo_test import class_names
 
@@ -289,13 +290,15 @@ def yolo_files(root, base, suffixes, wanted, variant_bases, cancel):
                 yield path.relative_to(root)
 
 
-def yolo_matches(source, wanted, variant_bases, cancel):
+def yolo_matches(source, wanted, variant_bases, cancel, workers):
     for split in source.splits:
         images, labels = defaultdict(list), defaultdict(list)
-        for index, base, suffixes in ((images, split.images, IMAGE_SUFFIXES), (labels, split.labels, {".txt"})):
-            for path in yolo_files(source.root, base, suffixes, wanted, variant_bases, cancel):
-                key = path_key(path.relative_to(base).with_suffix(""))
-                index[key].append(stamp(source.root, path))
+        with data_worker_map(workers, cancel=cancel) as process:
+            for index, base, suffixes in ((images, split.images, IMAGE_SUFFIXES), (labels, split.labels, {".txt"})):
+                paths = yolo_files(source.root, base, suffixes, wanted, variant_bases, cancel)
+                for item in process(lambda path: stamp(source.root, path), paths):
+                    key = path_key(item.path.relative_to(base).with_suffix(""))
+                    index[key].append(item)
         for key in images.keys() | labels.keys():
             check_cancelled(cancel)
             image_files, label_files = images[key], labels[key]
@@ -331,9 +334,9 @@ def labelme_members(root, wanted, exact, variant_bases, cancel):
     return members
 
 
-def labelme_matches(source, wanted, exact, variant_bases, cancel, progress, *, verify_all=False):
+def labelme_matches(source, wanted, exact, variant_bases, cancel, progress, *, workers, verify_all=False):
     members = None if verify_all else labelme_members(source.root, wanted, exact, variant_bases, cancel)
-    scan = scan_labelme(source.root, cancel, progress=progress, workers=4, members=members)
+    scan = scan_labelme(source.root, cancel, progress=progress, workers=workers, members=members)
     issue_labels = {}
     for issue in scan.issues:
         if issue["type"] in {"missing_image", "image_path_mismatch", "unreadable_json", "invalid_annotation"}:
@@ -405,7 +408,7 @@ def related_stems(origins, keys):
             for path in (image, origin.annotation) if path is not None}
 
 
-def find_samples(request, cancel=None, *, progress=None, verify_all=False):
+def find_samples(request, cancel=None, *, progress=None, verify_all=False, workers=DEFAULT_DATA_WORKERS):
     names, rejected = parse_names(request.names)
     source = identify_source(request.location, request.mode)
     exact = {filename_stem(name.rsplit("/", 1)[-1]) for name in names}
@@ -416,10 +419,10 @@ def find_samples(request, cancel=None, *, progress=None, verify_all=False):
                           for candidate in (path, origin.original, origin.annotation) if candidate is not None)}
     wanted = exact | related_stems(origins, origin_keys)
     if source.mode == YOLO:
-        candidates = yolo_matches(source, wanted, variant_bases, cancel)
+        candidates = yolo_matches(source, wanted, variant_bases, cancel, workers)
     else:
         candidates = labelme_matches(source, None if verify_all and request.include_augmented else wanted,
-                                     exact, variant_bases, cancel, progress, verify_all=verify_all)
+                                     exact, variant_bases, cancel, progress, verify_all=verify_all, workers=workers)
         if origins and not verify_all:
             candidates = tuple(candidates)
             # Older manifests may omit the annotation name that led to a matching image.
@@ -428,7 +431,8 @@ def find_samples(request, cancel=None, *, progress=None, verify_all=False):
                       and any(names.keys() & query_keys(item.path) for item in sample.files)}
             additional = related_stems(origins, linked - origin_keys) - wanted
             if additional:
-                candidates = labelme_matches(source, wanted | additional, exact, variant_bases, cancel, progress)
+                candidates = labelme_matches(source, wanted | additional, exact, variant_bases, cancel, progress,
+                                             workers=workers)
 
     by_origin, requested_origins = defaultdict(list), set()
     results, found = {}, set()
@@ -460,8 +464,8 @@ def find_samples(request, cancel=None, *, progress=None, verify_all=False):
                         rejected)
 
 
-def validate_selection(result, selection, cancel):
-    fresh = find_samples(result.request, cancel, verify_all=True)
+def validate_selection(result, selection, cancel, workers):
+    fresh = find_samples(result.request, cancel, verify_all=True, workers=workers)
     if fresh.source != result.source:
         raise ValueError("已加载的数据目录或配置有变化，请重新查询。")
     current = set(fresh.matches)
@@ -514,26 +518,33 @@ def copy_match(source, sample, output):
         raise
 
 
-def export_samples(result, selection, destination, cancel=None, *, progress=None):
-    available, issues = validate_selection(result, selection, cancel)
+def export_samples(result, selection, destination, cancel=None, *, progress=None, workers=DEFAULT_DATA_WORKERS):
+    available, issues = validate_selection(result, selection, cancel, workers)
     if not available:
         return BatchResult(0, tuple(issues))
     source = result.source
     completed, splits = 0, set()
     has_config = False
     with result_directory(destination, "样本查找", source.root) as (output, final):
-        for index, sample in enumerate(available, 1):
+        def copy_sample(sample):
             check_cancelled(cancel)
             try:
                 copy_match(source, sample, output)
             except (OSError, ValueError) as error:
-                issues.append(f"{sample.path}：{error}")
-            else:
-                completed += 1
-                if sample.split and sample.image:
-                    splits.add(sample.split)
-            if progress:
-                progress(index, len(available))
+                return sample, f"{sample.path}：{error}"
+            return sample, None
+
+        paths = [(sample.split, path_key(item.path)) for sample in available for item in sample.files]
+        copy_workers = workers if len(set(paths)) == len(paths) else 1
+        with data_worker_map(copy_workers, cancel=cancel) as process:
+            results = process(copy_sample, available)
+            for sample, error in measured(results, progress, total=len(available), stride=1):
+                if error is not None:
+                    issues.append(error)
+                else:
+                    completed += 1
+                    if sample.split and sample.image:
+                        splits.add(sample.split)
         check_cancelled(cancel)
         if not completed:
             raise ValueError(f"没有导出样本。{issues[0]}")
@@ -548,8 +559,8 @@ def export_samples(result, selection, destination, cancel=None, *, progress=None
     return BatchResult(completed, tuple(issues), final, has_config=has_config)
 
 
-def recycle_samples(result, selection, cancel=None, *, progress=None):
-    available, issues = validate_selection(result, selection, cancel)
+def recycle_samples(result, selection, cancel=None, *, progress=None, workers=DEFAULT_DATA_WORKERS):
+    available, issues = validate_selection(result, selection, cancel, workers)
     completed, recycled = 0, []
     for index, sample in enumerate(available, 1):
         if cancel is not None and cancel.is_set():

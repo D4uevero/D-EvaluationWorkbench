@@ -147,7 +147,7 @@ class OkSampleTests(unittest.TestCase):
 
         config = Augmentation((("rotate_90", None),), outputs_per_image=2)
         result = export_split_directory(self.images, self.labels, self.output, (1, 2, 1),
-                                        augmentation=config, augment_splits=("val",))
+                                        augmentation=config, augment_splits=("val",), workers=4)
         self.assertEqual(result.splits, {"train": 1, "val": 2, "test": 1})
         self.assertEqual(result.augmented, {"train": 0, "val": 4, "test": 0})
         self.assertFalse(result.errors)
@@ -170,7 +170,7 @@ class OkSampleTests(unittest.TestCase):
         for name, color in (("board.png", "red"), ("board_a1.png", "blue")):
             with Image.new("RGB", (2, 2), color) as image:
                 image.save(self.images / name)
-        result = export_split_directory(self.images, None, self.output, (1, 0, 0), augmentation=Augmentation())
+        result = export_split_directory(self.images, None, self.output, (1, 0, 0), augmentation=Augmentation(), workers=4)
         train = result.output / "images/train"
         self.assertEqual((train / "board_a1.png").read_bytes(), (self.images / "board_a1.png").read_bytes())
         with Image.open(train / "board_a1_2.png") as enhanced:

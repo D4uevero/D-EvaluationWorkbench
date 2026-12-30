@@ -2,23 +2,88 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QCheckBox, QHeaderView, QHBoxLayout, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSignalBlocker, Qt, QTimer
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QHeaderView, QHBoxLayout, QSplitter, QTableView, QVBoxLayout, QWidget,
+)
 
 from .grid import IMAGE_SUFFIXES
 from .preview import preview_frame
-from .qt_widgets import ImagePreview, button, fill_table, image_shortcuts, label, table
+from .qt_widgets import ImagePreview, button, image_shortcuts, label
+from .tasks import TaskExecutor
 from .training_export import source_file
 
 
+class CandidateTable(QAbstractTableModel):
+    headers = ("勾选", "图片", "复核原因")
+
+    def __init__(self, review):
+        super().__init__(review)
+        self.review = review
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.review.candidates) + len(self.review.issues)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.headers[section]
+        return super().headerData(section, orientation, role)
+
+    def is_checkbox(self, index):
+        return index.isValid() and index.column() == 0 and index.row() < len(self.review.candidates)
+
+    def flags(self, index):
+        flags = super().flags(index)
+        return flags | Qt.ItemFlag.ItemIsUserCheckable if self.is_checkbox(index) else flags
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row, column = index.row(), index.column()
+        if role == Qt.ItemDataRole.CheckStateRole and self.is_checkbox(index):
+            checked = self.review.candidates[row].image in self.review.checked
+            return Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            if row < len(self.review.candidates):
+                candidate = self.review.candidates[row]
+                return ("", candidate.image, candidate.reason)[column]
+            return ("", "检查或回收失败", self.review.issues[row - len(self.review.candidates)])[column]
+        return None
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if role != Qt.ItemDataRole.CheckStateRole or not self.is_checkbox(index):
+            return False
+        image = self.review.candidates[index.row()].image
+        if Qt.CheckState(value) == Qt.CheckState.Checked:
+            self.review.checked.add(image)
+        else:
+            self.review.checked.discard(image)
+        self.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
+        self.review.update_selection()
+        return True
+
+
+def candidate_preview(dataset, candidate):
+    path = source_file(Path(dataset.root), candidate.image, IMAGE_SUFFIXES)
+    frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
+    return frame
+
+
 class CandidateReview(QSplitter):
-    def __init__(self, recycle):
+    def __init__(self, recycle, tasks):
         super().__init__(Qt.Orientation.Horizontal)
         self.setChildrenCollapsible(False)
         self.dataset = None
         self.candidates = ()
         self.issues = ()
         self.checked = set()
+        self.preview_executor = TaskExecutor(None, tasks, thread_name_prefix="candidate-preview")
+        self.pending_preview = None
+        self.preview_timer = QTimer(self, interval=30)
+        self.preview_timer.timeout.connect(self.finish_preview)
 
         list_panel = QWidget()
         list_layout = QVBoxLayout(list_panel)
@@ -33,12 +98,21 @@ class CandidateReview(QSplitter):
         self.recycle_checked = button("删除所选项", lambda: recycle(self.selected_candidates()))
         selection.addWidget(self.recycle_checked)
         list_layout.addLayout(selection)
-        self.results = table(("勾选", "图片", "复核原因"))
+        self.results = QTableView()
+        self.model = CandidateTable(self)
+        self.results.setModel(self.model)
+        self.results.verticalHeader().hide()
+        self.results.verticalHeader().setDefaultSectionSize(33)
+        self.results.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.results.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.results.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.results.setAlternatingRowColors(True)
         self.results.setAccessibleName("数据检查待复核图片")
         self.results.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.results.setWordWrap(False)
-        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.results.itemChanged.connect(self.row_checked)
+        self.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.results.setColumnWidth(0, 60)
         self.results.selectionModel().currentRowChanged.connect(self.show_preview)
         list_layout.addWidget(self.results, 1)
         self.addWidget(list_panel)
@@ -73,41 +147,26 @@ class CandidateReview(QSplitter):
         self.set_results(None, (), ())
 
     def set_results(self, dataset, candidates, issues, *, checked=(), row=0):
-        self.dataset = dataset
-        self.candidates = tuple(candidates)
-        self.issues = tuple(issues)
-        self.checked = {item.image for item in self.candidates if item.image in checked}
-        with QSignalBlocker(self.results), QSignalBlocker(self.results.selectionModel()):
-            fill_table(self.results, [("", item.image, item.reason) for item in self.candidates]
-                       + [("", "检查或回收失败", issue) for issue in self.issues])
-            for index, candidate in enumerate(self.candidates):
-                item = self.results.item(index, 0)
-                item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                item.setCheckState(Qt.CheckState.Checked if candidate.image in self.checked else Qt.CheckState.Unchecked)
+        with QSignalBlocker(self.results.selectionModel()):
+            self.model.beginResetModel()
+            self.dataset = dataset
+            self.candidates = tuple(candidates)
+            self.issues = tuple(issues)
+            self.checked = {item.image for item in self.candidates if item.image in checked}
+            self.model.endResetModel()
             row = min(row, len(self.candidates) - 1)
-            self.results.setCurrentCell(row, 1 if row >= 0 else -1)
+            self.results.setCurrentIndex(self.model.index(row, 1))
         self.update_selection()
         self.show_preview()
         if row >= 0:
             self.results.setFocus(Qt.FocusReason.OtherFocusReason)
 
-    def row_checked(self, item):
-        if item.column() != 0 or not 0 <= item.row() < len(self.candidates):
-            return
-        image = self.candidates[item.row()].image
-        if item.checkState() == Qt.CheckState.Checked:
-            self.checked.add(image)
-        else:
-            self.checked.discard(image)
-        self.update_selection()
-
     def toggle_all(self):
         all_checked = bool(self.candidates) and len(self.checked) == len(self.candidates)
         self.checked = set() if all_checked else {item.image for item in self.candidates}
-        state = Qt.CheckState.Unchecked if all_checked else Qt.CheckState.Checked
-        with QSignalBlocker(self.results):
-            for row in range(len(self.candidates)):
-                self.results.item(row, 0).setCheckState(state)
+        if self.candidates:
+            self.model.dataChanged.emit(self.model.index(0, 0), self.model.index(len(self.candidates) - 1, 0),
+                                        [Qt.ItemDataRole.CheckStateRole])
         self.update_selection()
 
     def update_selection(self):
@@ -124,15 +183,16 @@ class CandidateReview(QSplitter):
         return tuple(item for item in self.candidates if item.image in self.checked)
 
     def current_candidate(self):
-        row = self.results.currentRow()
+        row = self.results.currentIndex().row()
         return self.candidates[row] if 0 <= row < len(self.candidates) else None
 
     def move_candidate(self, step):
         if self.candidates:
-            row = max(0, min(self.results.currentRow() + step, len(self.candidates) - 1))
-            self.results.setCurrentCell(row, 1)
+            row = max(0, min(self.results.currentIndex().row() + step, len(self.candidates) - 1))
+            self.results.setCurrentIndex(self.model.index(row, 1))
 
     def show_preview(self, *_signal):
+        self.cancel_preview()
         self.recycle_current.setEnabled(False)
         self.show_outline.hide()
         candidate = self.current_candidate()
@@ -146,18 +206,36 @@ class CandidateReview(QSplitter):
         info = [candidate.image, candidate.reason]
         if candidate.annotation:
             info.append(f"配对 JSON：{candidate.annotation}")
+        self.file_info.setText("\n".join(info))
+        self.preview.reset("正在加载图片…")
+        self.pending_preview = self.preview_executor.submit(candidate_preview, self.dataset, candidate)
+        self.preview_timer.start()
+
+    def finish_preview(self):
+        if self.pending_preview is None or not self.pending_preview.done():
+            return
+        future, self.pending_preview = self.pending_preview, None
+        self.preview_timer.stop()
+        candidate = self.current_candidate()
         try:
-            path = source_file(Path(self.dataset.root), candidate.image, IMAGE_SUFFIXES)
-            frame, _ = preview_frame(path, candidate.versions[0], retry="请重新扫描候选")
-            self.preview.show_rgb_frame(frame, size=candidate.image_size)
+            self.preview.show_rgb_frame(future.result(), size=candidate.image_size)
         except (OSError, ValueError, RuntimeError) as error:
             self.preview.reset("无法显示图片")
-            self.file_info.setText("\n".join((*info, str(error))))
+            self.file_info.setText(f"{self.file_info.text()}\n{error}")
             return
-        self.file_info.setText("\n".join(info))
         self.show_outline.setVisible(bool(candidate.outlines))
         self.update_outline()
         self.recycle_current.setEnabled(True)
+
+    def cancel_preview(self):
+        self.preview_timer.stop()
+        if self.pending_preview is not None:
+            self.pending_preview.cancel()
+            self.pending_preview = None
+
+    def close_preview(self):
+        self.cancel_preview()
+        self.preview_executor.shutdown(wait=False, cancel_futures=True)
 
     def update_outline(self, *_signal):
         candidate = self.current_candidate()
@@ -166,7 +244,7 @@ class CandidateReview(QSplitter):
 
     def finish_recycling(self, recycled, issues):
         recycled = set(recycled)
-        old_row = self.results.currentRow()
+        old_row = self.results.currentIndex().row()
         row = sum(item.image not in recycled for item in self.candidates[:max(0, old_row)])
         remaining = [item for item in self.candidates if item.image not in recycled]
         self.set_results(self.dataset, remaining, (*self.issues, *issues), checked=self.checked, row=row)

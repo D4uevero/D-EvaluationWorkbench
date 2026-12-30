@@ -24,6 +24,7 @@ from .supplemental_export_dialog import SupplementalExportDialog
 from .training_export import CLASS_IDS
 from .training_transforms import Rectangle, coarse_label, valid_rectangle
 from .tasks import TaskExecutor
+from .workbench_widgets import add_processing_threads
 
 
 SOURCE_KEY = "supplementalData/source"
@@ -141,6 +142,8 @@ class SupplementalDataPage(QObject):
         self.export_button = button("增强导出…", self.open_export, "primary")
         actions.addWidget(self.summary, 1)
         actions.addWidget(self.crop_kind)
+        self.workers = add_processing_threads(actions, "supplementalData/processingThreads", settings=self.settings)
+        self.workers.setToolTip("直接加载图片或裁剪原图时使用的线程数")
         actions.addWidget(self.crop_button)
         actions.addWidget(self.export_button)
         layout.addLayout(actions)
@@ -398,8 +401,10 @@ class SupplementalDataPage(QObject):
         if self.batch is None:
             self.batch = SupplementalBatch(self.storage, None)
         batch = self.batch
+        workers = self.workers.value()
+
         def load(cancel):
-            loaded, failures = batch.import_directory(directory, cancel, progress=self.progress.record)
+            loaded, failures = batch.import_directory(directory, cancel, progress=self.progress.record, workers=workers)
             return loaded, failures, batch.tiles(cancel)
 
         self.start_work("加载标注图片", load, self.images_loaded)
@@ -547,9 +552,10 @@ class SupplementalDataPage(QObject):
 
     def start_crop(self):
         batch, kind = self.batch, self.crop_kind.currentData()
+        workers = self.workers.value()
 
         def crop(cancel):
-            result = batch.crop_pending(cancel, kind=kind, progress=self.progress.record)
+            result = batch.crop_pending(cancel, kind=kind, progress=self.progress.record, workers=workers)
             return kind, result, batch.crop_queue(), batch.tiles(cancel)
 
         self.start_work("裁剪原图", crop, self.crop_finished)
@@ -971,6 +977,7 @@ class SupplementalDataPage(QObject):
             control.setEnabled(ready and bool(field.input.text().strip()) and any(
                 self.queued.get(path) != kind for path in available))
         self.crop_kind.setEnabled(ready)
+        self.workers.setEnabled(ready)
         self.crop_button.setEnabled(ready and bool(queue_counts[self.crop_kind.currentData()]))
         self.export_button.setEnabled(ready and bool(counts[ANNOTATED] or counts[OK]))
         self.remove_direct_button.setEnabled(ready and bool(self.selected_direct_images()))

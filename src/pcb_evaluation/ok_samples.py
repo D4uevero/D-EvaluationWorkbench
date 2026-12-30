@@ -10,6 +10,7 @@ from random import Random
 from shutil import copy2
 from stat import S_ISREG
 from tempfile import mkdtemp
+from threading import Lock
 
 from PIL import Image
 
@@ -17,14 +18,15 @@ from .dataset_splits import DATASET_SPLITS, DEFAULT_SPLIT_RATIOS, split_counts
 from .file_io import is_link, read_json, write_json
 from .grid import IMAGE_SUFFIXES
 from .paths import allocate_image_name, augmented_image_name
+from .progress import DEFAULT_DATA_WORKERS, MAX_DATA_WORKERS, data_worker_map, measured
 from .tasks import check_cancelled
 from .training_transforms import augment, augmentation_recipes, save_processed_image
 from .xanylabeling import paired_image
 
 
 LABEL_SUFFIXES = {".txt", ".json"}
-DEFAULT_SCAN_WORKERS = 4
-MAX_SCAN_WORKERS = 32
+DEFAULT_SCAN_WORKERS = DEFAULT_DATA_WORKERS
+MAX_SCAN_WORKERS = MAX_DATA_WORKERS
 SCAN_THREADS_KEY = "ok_samples/scan_threads"
 
 
@@ -250,7 +252,7 @@ def export_sample(scan, sample, output, split=""):
         raise
 
 
-def export_augmented_sample(sample, output, split, augmentation, used, cancel):
+def export_augmented_sample(sample, output, split, recipes, cancel):
     image = sample.image.path
     images = output / "images" / split
     labels = output / "labels" / split
@@ -258,9 +260,8 @@ def export_augmented_sample(sample, output, split, augmentation, used, cancel):
     count = 0
     try:
         with Image.open(images / image) as original:
-            for index, operations, seed in augmentation_recipes(augmentation, image.as_posix()):
+            for name, operations, seed in recipes:
                 check_cancelled(cancel)
-                name = allocate_image_name(augmented_image_name(image, index), used)
                 saved = images / name
                 enhanced, _ = augment(original, (), operations, seed)
                 try:
@@ -316,7 +317,7 @@ def export_split_directory(images, labels, destination, ratios, cancel=None, *, 
     if (fresh.images, fresh.labels) != (images, labels):
         raise ValueError("图片或标签目录已发生变化，请重新扫描。")
     return process_verified_samples(fresh, fresh.samples, parent, cancel, ratios, copying=copying,
-                                    augmentation=augmentation, augment_splits=augment_splits)
+                                    augmentation=augmentation, augment_splits=augment_splits, workers=workers)
 
 
 def process_samples(scan, selection, cancel=None, destination=None, *, workers=1, progress=None, split_ratios=None,
@@ -330,14 +331,13 @@ def process_samples(scan, selection, cancel=None, destination=None, *, workers=1
     fresh = scan_ok_samples(scan.images, scan.labels, cancel, workers=workers, progress=progress)
     if (fresh.images, fresh.labels) != (scan.images, scan.labels):
         raise ValueError("图片或标签目录已发生变化，请重新扫描。")
-    return process_verified_samples(fresh, selection, parent, cancel, split_ratios, copying=copying)
+    return process_verified_samples(fresh, selection, parent, cancel, split_ratios, copying=copying, workers=workers)
 
 
 def process_verified_samples(fresh, selection, parent, cancel, split_ratios, *, copying=None, augmentation=None,
-                             augment_splits=()):
+                             augment_splits=(), workers=1):
     current = {sample.image.path: sample for sample in fresh.samples}
     completed, errors, skipped = set(), [], 0
-    output = None
     eligible = []
     for sample in selection:
         check_cancelled(cancel)
@@ -347,51 +347,100 @@ def process_verified_samples(fresh, selection, parent, cancel, split_ratios, *, 
             skipped += 1
 
     splits = dict.fromkeys(DATASET_SPLITS, 0) if split_ratios is not None else None
-    work = split_samples(eligible, split_ratios) if splits is not None else ((sample, "") for sample in eligible)
-    augmented = None
-    if augmentation is not None:
-        augmented = dict.fromkeys(DATASET_SPLITS, 0)
-        used = {split: set() for split in augment_splits}
-        work = list(work)
-        for sample, split in work:
-            if split in used:
-                used[split].add(sample.image.path.with_suffix("").as_posix().casefold())
-    if copying is not None:
-        copying(0, len(eligible))
-    for processed, (sample, split) in enumerate(work, start=1):
+    work = list(split_samples(eligible, split_ratios)) if splits is not None else [(sample, "") for sample in eligible]
+    if parent is not None:
+        return export_verified_samples(fresh, work, parent, cancel, skipped, splits, copying, augmentation,
+                                       augment_splits, workers)
+
+    for sample, _ in measured(work, copying, stride=1):
         check_cancelled(cancel)
         image = sample.image.path
         try:
             verify_sample(fresh, sample)
-            if parent is not None:
-                if output is None:
-                    output = Path(mkdtemp(prefix="OK样本-", dir=parent))
-                    for directory in ("images", "labels"):
-                        for name in (splits if splits is not None else ("",)):
-                            (output / directory / name).mkdir(parents=True, exist_ok=True)
-                export_sample(fresh, sample, output, split)
-                completed.add(image)
-                if splits is not None:
-                    splits[split] += 1
-                if augmented is not None and split in used:
-                    augmented[split] += export_augmented_sample(sample, output, split, augmentation, used[split], cancel)
-            else:
-                recycle_file(fresh.images / image)
-                completed.add(image)
-                for item in sample.labels:
-                    try:
-                        ensure_direct_path(fresh.labels / item.path.parent)
-                        if stamp(fresh.labels, item.path) != item:
-                            raise ValueError("标签已发生变化，已保留该标签。")
-                        recycle_file(fresh.labels / item.path)
-                    except (OSError, ValueError) as error:
-                        errors.append(f"{item.path.as_posix()}：{error}")
+            recycle_file(fresh.images / image)
+            completed.add(image)
+            for item in sample.labels:
+                try:
+                    ensure_direct_path(fresh.labels / item.path.parent)
+                    if stamp(fresh.labels, item.path) != item:
+                        raise ValueError("标签已发生变化，已保留该标签。")
+                    recycle_file(fresh.labels / item.path)
+                except (OSError, ValueError) as error:
+                    errors.append(f"{item.path.as_posix()}：{error}")
         except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as error:
             errors.append(f"{image.as_posix()}：{error}")
-        if copying is not None:
-            copying(processed, len(eligible))
 
-    if parent is None:
-        remaining = tuple(item for item in fresh.samples if item.image.path not in completed)
-        fresh = replace(fresh, samples=remaining, total=fresh.total - len(completed))
+    remaining = tuple(item for item in fresh.samples if item.image.path not in completed)
+    fresh = replace(fresh, samples=remaining, total=fresh.total - len(completed))
+    return BatchResult(fresh, completed, skipped, errors, None, splits, None)
+
+
+def export_verified_samples(fresh, work, parent, cancel, skipped, splits, copying, augmentation, augment_splits, workers):
+    completed, errors = set(), []
+    output = None
+    output_lock = Lock()
+    augmented = dict.fromkeys(DATASET_SPLITS, 0) if augmentation is not None else None
+    used = {split: set() for split in augment_splits} if augmented is not None else {}
+    paths = []
+    for sample, split in work:
+        paths.extend((split, kind, item.path)
+                     for kind, files in (("images", (sample.image,)), ("labels", sample.labels)) for item in files)
+        if split in used:
+            used[split].add(sample.image.path.with_suffix("").as_posix().casefold())
+    if len(set(paths)) != len(paths):
+        workers = 1
+
+    def copy(entry):
+        nonlocal output
+        sample, split = entry
+        try:
+            verify_sample(fresh, sample)
+            with output_lock:
+                check_cancelled(cancel)
+                if output is None:
+                    folder = Path(mkdtemp(prefix="OK样本-", dir=parent))
+                    for directory in ("images", "labels"):
+                        for name in (splits if splits is not None else ("",)):
+                            (folder / directory / name).mkdir(parents=True, exist_ok=True)
+                    output = folder
+            export_sample(fresh, sample, output, split)
+        except (OSError, ValueError, RuntimeError) as error:
+            return sample, split, str(error)
+        return sample, split, None
+
+    def enhancements(copied):
+        for sample, split, error in copied:
+            recipes = []
+            if error is None and split in used:
+                image = sample.image.path
+                for index, operations, seed in augmentation_recipes(augmentation, image.as_posix()):
+                    name = allocate_image_name(augmented_image_name(image, index), used[split])
+                    recipes.append((name, operations, seed))
+            yield sample, split, error, recipes
+
+    def augment_sample(entry):
+        sample, split, copy_error, recipes = entry
+        saved, error = 0, copy_error
+        if recipes:
+            try:
+                saved = export_augmented_sample(sample, output, split, recipes, cancel)
+            except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as failure:
+                error = str(failure)
+        return sample, split, copy_error is None, saved, error
+
+    with data_worker_map(workers, cancel=cancel) as process:
+        copied = process(copy, work)
+        results = process(augment_sample, enhancements(copied)) if augmented is not None else (
+            (sample, split, error is None, 0, error) for sample, split, error in copied
+        )
+        for sample, split, saved, enhanced, error in measured(results, copying, total=len(work), stride=1):
+            if saved:
+                completed.add(sample.image.path)
+                if splits is not None:
+                    splits[split] += 1
+            if enhanced:
+                augmented[split] += enhanced
+            if error is not None:
+                errors.append(f"{sample.image.path.as_posix()}：{error}")
+
     return BatchResult(fresh, completed, skipped, errors, output, splits, augmented)

@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 from .evaluation import metrics, number, timestamp
 from .file_io import IMAGE_FORMATS, file_version, open_image, read_json, write_json
 from .manual_review import ReviewStore, validate_review
-from .progress import measured
+from .progress import data_worker_map, measured
 from .store import Runs, local_path
 
 
@@ -61,24 +61,26 @@ def production_boxes(data, size):
     return boxes
 
 
-def import_frames(source, *, progress=None):
+def import_frames(source, *, progress=None, workers=1):
     records = []
     anomalies = []
     seen_images = set()
     seen_frames = set()
-    for sidecar in measured(sorted(source.rglob("*.json")), progress):
+    def inspect(sidecar):
         relative = sidecar.relative_to(source).as_posix()
         try:
             data = read_json(sidecar)
         except (OSError, ValueError) as error:
             if sidecar.stem.casefold().startswith("frame_"):
-                anomalies.append({"file": relative, "decision": "", "reason": f"无法读取逐帧 JSON：{error}"})
-            continue
+                issue = {"file": relative, "decision": "", "reason": f"无法读取逐帧 JSON：{error}"}
+                return None, (), None, issue
+            return None, (), None, None
         if not isinstance(data, dict) or "decision_result" not in data or "camera_id" not in data:
-            continue
+            return None, (), None, None
         decision = str(data.get("decision_result") or "").strip().upper()
         if decision not in FRAME_DECISIONS or str(data.get("decision_mode", "")).casefold() == "random_test":
-            continue
+            return None, (), None, None
+        name, identity = None, ()
         try:
             if decision not in {"OK", "NG"} or data.get("decision_skip_frame") or data.get("manual_inspection_required"):
                 raise ValueError(str(data.get("decision_error_code") or "生产未给出可评分的 OK/NG 结果。"))
@@ -86,8 +88,6 @@ def import_frames(source, *, progress=None):
             name = image.relative_to(source).as_posix()
             identity = tuple(str(data.get(key) or "").strip() for key in ("session_id", "node_id", "camera_id"))
             identity += (str(data.get("frame_id") or data.get("image_id") or "").strip(),)
-            if name in seen_images or (all(identity) and identity in seen_frames):
-                raise ValueError("此帧已导入，重复记录已跳过。")
             version = file_version(image)
             with open_image(image, formats=IMAGE_FORMATS) as original:
                 if original.getexif().get(274, 1) != 1:
@@ -96,14 +96,26 @@ def import_frames(source, *, progress=None):
             if file_version(image) != version:
                 raise ValueError("导入期间原图发生变化。")
             boxes = production_boxes(data, size)
-            records.append({"image": name, "state": "ok", "version": version, "size": size,
-                            "boxes": len(boxes), "production_boxes": boxes, "decision": decision,
-                            "sidecar": relative, "route": str(data.get("decision_route") or "")})
-            seen_images.add(name)
-            if all(identity):
-                seen_frames.add(identity)
+            record = {"image": name, "state": "ok", "version": version, "size": size,
+                      "boxes": len(boxes), "production_boxes": boxes, "decision": decision,
+                      "sidecar": relative, "route": str(data.get("decision_route") or "")}
+            return name, identity, record, None
         except (OSError, ValueError, OverflowError) as error:
-            anomalies.append({"file": relative, "decision": decision, "reason": str(error)})
+            return name, identity, None, {"file": relative, "decision": decision, "reason": str(error)}
+
+    sidecars = sorted(source.rglob("*.json"))
+    with data_worker_map(workers) as process:
+        for name, identity, record, issue in measured(process(inspect, sidecars), progress, total=len(sidecars)):
+            if name in seen_images or (all(identity) and identity in seen_frames):
+                duplicate = issue if issue is not None else {"file": record["sidecar"], "decision": record["decision"]}
+                anomalies.append({**duplicate, "reason": "此帧已导入，重复记录已跳过。"})
+            elif issue is not None:
+                anomalies.append(issue)
+            elif record is not None:
+                records.append(record)
+                seen_images.add(name)
+                if all(identity):
+                    seen_frames.add(identity)
     return records, anomalies
 
 
@@ -125,11 +137,11 @@ class ProductionRuns(Runs):
             raise ValueError("生产逐帧记录无效。")
         return {key: run[key] for key in ("id", "source", "created_at", "status", "total")}
 
-    def import_directory(self, value, *, progress=None):
+    def import_directory(self, value, *, progress=None, workers=1):
         source = local_path(value, "生产会话目录")
         if not source.is_dir():
             raise ValueError(f"找不到生产会话目录：{source}")
-        records, anomalies = import_frames(source, progress=progress)
+        records, anomalies = import_frames(source, progress=progress, workers=workers)
         if not records and not anomalies:
             raise ValueError("未找到 pcb_0915 的生产逐帧 JSON。请选择含原图和同名 JSON 的会话目录。")
         snapshot = {"source": str(source), "images": records, "anomalies": anomalies}
@@ -143,7 +155,7 @@ class ProductionRuns(Runs):
         return run_id
 
 
-def calculate_production_report(store, run_id, *, progress=None):
+def calculate_production_report(store, run_id, *, progress=None, workers=1):
     run = store.manifest(run_id)
     reviews = ReviewStore(store.directory(run_id)).load()
     counts = defaultdict(Counter)
@@ -151,20 +163,32 @@ def calculate_production_report(store, run_id, *, progress=None):
     issues = []
     reviewed_truth = {}
     anomalies = list(run["anomalies"])
-    for record in measured(run["images"], progress):
+    def verify(record):
         name = record["image"]
         review = reviews.get(name, (0, {}))[1]
         if not review.get("confirmed"):
-            continue
-        predictions = record["production_boxes"]
+            return record, None, None
         try:
             if file_version(Path(run["source"]) / name) != record["version"]:
                 raise ValueError("原图在导入后发生变化，请重新导入。")
-            validate_review(record, predictions, review, production=True)
+            validate_review(record, record["production_boxes"], review, production=True)
         except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-            anomalies.append({"file": record["sidecar"], "decision": record["decision"], "reason": str(error)})
+            return record, None, {"file": record["sidecar"], "decision": record["decision"], "reason": str(error)}
+        return record, review, None
+
+    def verified_records():
+        # Keep progress tied to the ordered reduction, including unreviewed records.
+        with data_worker_map(workers) as process:
+            yield from process(verify, run["images"])
+
+    for record, review, error in measured(verified_records(), progress, total=len(run["images"])):
+        if error is not None:
+            anomalies.append(error)
             totals["invalid_reviews"] += 1
+        if review is None:
             continue
+        name = record["image"]
+        predictions = record["production_boxes"]
         totals["reviewed"] += 1
         totals["reviewed_ok"] += record["decision"] == "OK"
         totals["reviewed_empty"] += not predictions
