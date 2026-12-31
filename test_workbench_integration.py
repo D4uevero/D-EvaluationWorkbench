@@ -14,11 +14,12 @@ from pcb_evaluation.dataset_processing import (
     AnnotationBatchCollision, LabelOutput, cleanup_candidates, export_annotation_batches, preprocess_dataset,
     recycle_candidates,
 )
-from pcb_evaluation.detection_formats import export_detection_format
+from pcb_evaluation.detection_formats import export_classification, export_detection_format, prepare_direct_yolo
 from pcb_evaluation.evaluation_feedback import FeedbackQueue, detection_feedback, prepare_feedback_batch
 from pcb_evaluation.file_io import file_version, read_json, write_json
 from pcb_evaluation.incremental_split import plan_incremental_split, save_incremental_manifests
 from pcb_evaluation.ok_samples import scan_ok_samples
+from pcb_evaluation.preannotation import PreannotationSettings, preannotate
 from pcb_evaluation.training_export import (
     YoloExportPlan, YoloExportSettings, export_planned_split, export_yolo, plan_augmented_split,
 )
@@ -40,6 +41,131 @@ def membership(output):
 
 
 class WorkbenchIntegrationTests(unittest.TestCase):
+    def test_direct_yolo_splits_source_groups_and_requires_enough_groups(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, destination = root / "source", root / "output"
+            for index in range(2):
+                labeled_image(source, f"board-{index}.png", "blue", [])
+            _, datasets, _, _ = preprocess_dataset(
+                Dataset.from_paths(source), destination, "augment", augmentation=Augmentation(),
+            )
+            plan, issues = prepare_direct_yolo(datasets[0], (99, 1, 0), 42)
+            self.assertEqual(issues, [])
+            self.assertEqual({entry.split for entry in plan.entries}, {"train", "val"})
+            for origin in {entry.origin for entry in plan.entries}:
+                related = [entry for entry in plan.entries if entry.origin == origin]
+                self.assertEqual(len(related), 2)
+                self.assertEqual(len({entry.split for entry in related}), 1)
+            with self.assertRaisesRegex(ValueError, "至少需要 3 组"):
+                prepare_direct_yolo(datasets[0], (80, 10, 10), 42)
+
+    def test_preannotation_maps_tiled_boxes_and_masks_back_to_the_original(self):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, destination = root / "images", root / "output"
+            source.mkdir()
+            image_path = source / "board.png"
+            Image.new("RGB", (41, 31), "blue").save(image_path)
+            weights = root / "model.pt"
+            weights.touch()
+            dataset = Dataset.from_paths(source)
+
+            for task, tiled in (("detect", False), ("detect", True), ("segment", True)):
+                with self.subTest(task=task, tiled=tiled):
+                    batches = []
+
+                    def predict(*, source, batch, **_settings):
+                        self.assertEqual(batch, len(source))
+                        batches.append(batch)
+                        if not tiled:
+                            self.assertEqual(source, [str(image_path)])
+                        if task == "segment" and batch > 1:
+                            raise RuntimeError("simulate a backend that only accepts one crop")
+                        results = []
+                        for item in source:
+                            width, height = item.size if tiled else (41, 31)
+                            boxes = SimpleNamespace(xyxy=np.array([[1, 2, 6, 7]]), conf=np.array([0.8]), cls=np.array([0]))
+                            masks = SimpleNamespace(xy=[np.array([[1, 2], [6, 2], [4, 7]])]) if task == "segment" else None
+                            results.append(SimpleNamespace(orig_shape=(height, width), boxes=boxes, masks=masks,
+                                                           names={0: "banmian"}))
+                        return results
+
+                    settings = PreannotationSettings(task=task, batch=4, tiled_inference=tiled)
+                    output, _, count, issues = preannotate(
+                        dataset, weights, destination, settings,
+                        model_factory=lambda _weights: SimpleNamespace(task=task, predict=predict),
+                    )
+                    self.assertEqual((count, issues), (1, []))
+                    self.assertEqual((output / "data" / "board.png").read_bytes(), image_path.read_bytes())
+                    self.assertFalse(image_path.with_suffix(".json").exists())
+                    document = read_json(output / "data" / "board.json")
+                    self.assertEqual((document["imageWidth"], document["imageHeight"]), (41, 31))
+                    self.assertTrue(document["pcb_preannotation_pending"])
+                    self.assertEqual(len(document["shapes"]), 6 if tiled else 1)
+                    last = document["shapes"][-1]
+                    if task == "segment":
+                        self.assertEqual(last["shape_type"], "polygon")
+                        self.assertEqual(last["points"], [[28, 17], [33, 17], [31, 22]])
+                        self.assertEqual(batches, [4, 1, 1, 1, 1, 2, 1, 1])
+                    elif tiled:
+                        self.assertEqual(last["points"], [[28, 17], [33, 17], [33, 22], [28, 22]])
+                        self.assertEqual(batches, [4, 2])
+                    else:
+                        self.assertEqual(last["points"], [[1, 2], [6, 2], [6, 7], [1, 7]])
+                        self.assertEqual(batches, [1])
+                    manifest = read_json(output / "result_manifest.json")
+                    self.assertEqual(manifest["settings"]["tiled_inference"], tiled)
+
+    def test_labelme_augmentation_transforms_polygon_and_rectangle_together(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, destination = root / "source", root / "export"
+            polygon = {"label": "segment", "shape_type": "polygon", "points": [[2, 3], [30, 1], [11, 21]],
+                       "group_id": 7, "flags": {"keep": True}}
+            rectangle = rectangle_shape("banmian", (3, 4, 13, 15))
+            path = labeled_image(source, "board.png", "blue", [polygon, rectangle])
+            result, _, count, issues = preprocess_dataset(
+                Dataset.from_paths(source), destination, "augment", augmentation=Augmentation((("rotate_90", None),)),
+            )
+            self.assertEqual((count, issues), (2, []))
+            self.assertEqual(read_json(path.with_suffix(".json"))["shapes"], [polygon, rectangle])
+            original = read_json(result / "data" / "board.json")
+            self.assertEqual(original["shapes"], [polygon, rectangle])
+            augmented = read_json(result / "data" / "board_a1.json")
+            self.assertEqual((augmented["imageWidth"], augmented["imageHeight"]), (30, 40))
+            self.assertEqual(augmented["shapes"], [
+                {**polygon, "points": [[3, 38], [1, 10], [21, 29]]},
+                rectangle_shape("banmian", (4, 27, 15, 37)),
+            ])
+
+    def test_classification_split_keeps_each_boards_crops_and_augmented_images_together(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, destination = root / "boards", root / "export"
+            destination.mkdir()
+            shapes = [rectangle_shape("scratch", (1, 1, 13, 14)), rectangle_shape("copper", (14, 2, 30, 16))]
+            for index in range(3):
+                labeled_image(source, f"board-{index}.png", "blue", shapes)
+            _, datasets, _, _ = preprocess_dataset(Dataset.from_paths(source), destination, "roi")
+            result = export_classification(datasets[0], destination, ratios=(1, 1, 1), augmentation=Augmentation(),
+                                           augment_splits=("val",))
+            samples = read_json(result / "result_manifest.json")["samples"]
+            self.assertEqual(len(samples), 8)
+            self.assertEqual({item["split"] for item in samples if item["operations"]}, {"val"})
+            self.assertEqual({item["split"] for item in samples}, {"train", "val", "test"})
+            for index in range(3):
+                board = [item for item in samples if Path(item["origin_image"]).stem == f"board-{index}"]
+                self.assertEqual(len({item["split"] for item in board}), 1)
+                for item in board:
+                    path = Path(item["image"])
+                    self.assertEqual(path.parts[:2], (item["split"], item["category"]))
+                    self.assertTrue((result / path).is_file())
+
     def test_annotation_batches_route_empty_and_missing_to_ok_screening(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

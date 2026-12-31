@@ -59,32 +59,56 @@ class Rectangle:
     bottom: float
 
 
-def parse_rectangles(raw, size):
+def annotation_shapes(raw, size):
     shapes = raw.get("shapes")
     if not isinstance(shapes, list):
         raise ValueError("标注 JSON 的 shapes 必须是数组。")
     width, height = size
     if (raw.get("imageWidth"), raw.get("imageHeight")) != size:
         raise ValueError(f"标注尺寸与图片尺寸 {width} × {height} 不一致。")
-    rectangles = []
-    for index, shape in enumerate(shapes, 1):
-        if not isinstance(shape, dict) or shape.get("shape_type") != "rectangle":
-            raise ValueError(f"第 {index} 个标注不是矩形框。")
-        label = shape.get("label")
-        if not isinstance(label, str) or not label.strip():
-            raise ValueError(f"第 {index} 个矩形框缺少标签。")
+    return shapes
+
+
+def parse_rectangle(shape, size, index):
+    if not isinstance(shape, dict) or shape.get("shape_type") != "rectangle":
+        raise ValueError(f"第 {index} 个标注不是矩形框。")
+    label = shape.get("label")
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError(f"第 {index} 个矩形框缺少标签。")
+    try:
+        points = shape["points"]
+        if not isinstance(points, list) or len(points) < 2:
+            raise ValueError
+        xs, ys = zip(*((float(x), float(y)) for x, y in points))
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"第 {index} 个矩形框的坐标格式无效。") from error
+    rectangle = Rectangle(label.strip(), min(xs), min(ys), max(xs), max(ys))
+    if not all(math.isfinite(value) for value in (*xs, *ys)) or not valid_rectangle(rectangle, size):
+        raise ValueError(f"第 {index} 个矩形框越界或宽高无效。")
+    return rectangle
+
+
+def parse_rectangles(raw, size):
+    return [parse_rectangle(shape, size, index) for index, shape in enumerate(annotation_shapes(raw, size), 1)]
+
+
+def parse_augmentation_shapes(raw, size):
+    width, height = size
+    geometries = []
+    for index, shape in enumerate(annotation_shapes(raw, size), 1):
+        if not isinstance(shape, dict) or shape.get("shape_type") != "polygon":
+            geometries.append(parse_rectangle(shape, size, index))
+            continue
         try:
-            points = shape["points"]
-            if not isinstance(points, list) or len(points) < 2:
+            if not isinstance(shape["points"], list):
                 raise ValueError
-            xs, ys = zip(*((float(x), float(y)) for x, y in points))
+            points = tuple((float(x), float(y)) for x, y in shape["points"])
         except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise ValueError(f"第 {index} 个矩形框的坐标格式无效。") from error
-        rectangle = Rectangle(label.strip(), min(xs), min(ys), max(xs), max(ys))
-        if not all(math.isfinite(value) for value in (*xs, *ys)) or not valid_rectangle(rectangle, size):
-            raise ValueError(f"第 {index} 个矩形框越界或宽高无效。")
-        rectangles.append(rectangle)
-    return rectangles
+            raise ValueError(f"第 {index} 个多边形的坐标格式无效。") from error
+        if len(set(points)) < 3 or not all(0 <= x <= width and 0 <= y <= height for x, y in points):
+            raise ValueError(f"第 {index} 个多边形越界或顶点不足。")
+        geometries.append(points)
+    return geometries
 
 
 def valid_rectangle(rectangle, size):
@@ -113,25 +137,35 @@ def augmentation_recipes(config, source_image):
         yield index, tuple((name, values[name]) for name in enabled if name in picked), seed + index
 
 
-def transpose_rectangle(rectangle, operation, size):
+def transpose_point(x, y, operation, size):
     width, height = size
-    label = rectangle.label
-    left, top, right, bottom = rectangle.left, rectangle.top, rectangle.right, rectangle.bottom
     if operation == "horizontal_flip":
-        return Rectangle(label, width - right, top, width - left, bottom)
+        return width - x, y
     if operation == "vertical_flip":
-        return Rectangle(label, left, height - bottom, right, height - top)
+        return x, height - y
     if operation == "rotate_90":
-        return Rectangle(label, top, width - right, bottom, width - left)
+        return y, width - x
     if operation == "rotate_180":
-        return Rectangle(label, width - right, height - bottom, width - left, height - top)
-    return Rectangle(label, height - bottom, left, height - top, right)  # rotate_270
+        return width - x, height - y
+    return height - y, x  # rotate_270
 
 
-def augment(image, rectangles, operations, seed):
+def transpose_rectangle(rectangle, operation, size):
+    x1, y1 = transpose_point(rectangle.left, rectangle.top, operation, size)
+    x2, y2 = transpose_point(rectangle.right, rectangle.bottom, operation, size)
+    return Rectangle(rectangle.label, min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
+def transpose_labelme_geometry(geometry, operation, size):
+    if isinstance(geometry, Rectangle):
+        return transpose_rectangle(geometry, operation, size)
+    return tuple(transpose_point(x, y, operation, size) for x, y in geometry)
+
+
+def augment(image, geometries, operations, seed, *, transform=transpose_rectangle):
     for name, value in operations:
         if name in TRANSPOSES:
-            rectangles = [transpose_rectangle(box, name, image.size) for box in rectangles]
+            geometries = [transform(geometry, name, image.size) for geometry in geometries]
             image = image.transpose(TRANSPOSES[name])
         elif name == "brightness":
             image = ImageEnhance.Brightness(image).enhance(value)
@@ -145,7 +179,7 @@ def augment(image, rectangles, operations, seed):
             pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
             noise = np.random.default_rng(seed).normal(0, value, pixels.shape)
             image = Image.fromarray(np.clip(pixels + noise, 0, 255).astype(np.uint8))
-    return image, rectangles
+    return image, geometries
 
 
 def save_processed_image(image, path: Path):

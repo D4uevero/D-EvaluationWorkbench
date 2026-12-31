@@ -25,7 +25,9 @@ from .paths import allocate_image_name
 from .progress import DEFAULT_DATA_WORKERS, data_worker_map, measured
 from .tasks import check_cancelled
 from .training_export import copy_image, source_file
-from .training_transforms import augment, augmentation_recipes, parse_rectangles, save_processed_image
+from .training_transforms import (
+    Rectangle, augment, augmentation_recipes, parse_augmentation_shapes, save_processed_image, transpose_labelme_geometry,
+)
 from .xanylabeling import paired_image, rectangle_shape
 
 
@@ -303,11 +305,11 @@ def preprocess_dataset(dataset, destination, operation, cancel=None, *, progress
                         for category, group in label_groups(shapes, separator, choice).items():
                             plans.append((part, rel, group, None, category, None))
                 else:
-                    boxes = parse_rectangles(raw, size)
+                    geometries = parse_augmentation_shapes(raw, size)
                     plans.append(("data", rel, shapes, None, None, None))
                     for index, effects, seed in augmentation_recipes(augmentation, sample.image):
                         name = rel.with_stem(f"{rel.stem}_a{index}")
-                        plans.append(("data", name, shapes, None, None, (boxes, effects, seed)))
+                        plans.append(("data", name, shapes, None, None, (geometries, effects, seed)))
                 if any(plan[3] or plan[5] for plan in plans):
                     image.load()
         except (OSError, ValueError, OverflowError, RecursionError, Image.DecompressionBombError) as error:
@@ -349,12 +351,17 @@ def preprocess_dataset(dataset, destination, operation, cancel=None, *, progress
                                                  path.suffix.lower() == ".png" else cropped, path)
                             result_size = cropped.size
                     elif recipe:
-                        boxes, effects, seed = recipe
-                        transformed, mapped = augment(image, boxes, effects, seed)
+                        geometries, effects, seed = recipe
+                        transformed, mapped = augment(image, geometries, effects, seed, transform=transpose_labelme_geometry)
                         result_size = transformed.size
-                        selected = [{**shape, "points": rectangle_shape(
-                            box.label, (box.left, box.top, box.right, box.bottom)
-                        )["points"]} for shape, box in zip(raw["shapes"], mapped)]
+                        selected = []
+                        for shape, geometry in zip(raw["shapes"], mapped):
+                            if isinstance(geometry, Rectangle):
+                                bounds = (geometry.left, geometry.top, geometry.right, geometry.bottom)
+                                points = rectangle_shape(geometry.label, bounds)["points"]
+                            else:
+                                points = [list(point) for point in geometry]
+                            selected.append({**shape, "points": points})
                         try:
                             save_processed_image(transformed, path)
                         finally:

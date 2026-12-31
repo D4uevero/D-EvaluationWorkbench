@@ -117,6 +117,17 @@ QHeaderView::section {
 QTabWidget::pane { border: 1px solid #dce4e9; border-radius: 7px; background: #f3f6f8; }
 QTabBar::tab { background: #e8eef1; color: #475969; padding: 7px 18px; margin-right: 3px; }
 QTabBar::tab:selected { background: #ffffff; color: #075d57; font-weight: 700; }
+QTreeView#projectDatasetsTree {
+    background: #ffffff; alternate-background-color: #f6f9fb; border: 1px solid #dce4e9;
+    border-radius: 8px; font-size: 15px; show-decoration-selected: 1;
+    selection-background-color: #d7eeea; selection-color: #173b3b;
+}
+QTreeView#projectDatasetsTree::item { padding: 8px 8px; border-bottom: 1px solid #e9eef1; }
+QTreeView#projectDatasetsTree::item:hover { background: #eef7f6; }
+QTreeView#projectDatasetsTree::item:selected { background: #d7eeea; color: #173b3b; }
+QTreeView#projectDatasetsTree QHeaderView::section { padding: 11px 12px; font-size: 14px; }
+QLabel#projectDetailsTitle { color: #182332; font-size: 22px; font-weight: 700; }
+QTextEdit#projectDatasetPaths { background: #ffffff; color: #34495a; border: 0; font-size: 14px; }
 QListWidget#exportStepOrder { background: #f6f9fb; border: 1px solid #dce4e9; border-radius: 7px; }
 QListWidget#exportStepOrder::item { padding-left: 11px; border-bottom: 1px solid #e4ebef; }
 QListWidget#exportStepOrder::item:hover, QListWidget#exportStepOrder::item:selected {

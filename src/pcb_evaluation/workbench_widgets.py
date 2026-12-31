@@ -72,10 +72,23 @@ def choose_dataset(parent, *, title="导入数据集"):
 
 class CatalogController(QObject):
     changed = Signal()
+    dataset_scanned = Signal(object, object)
 
     def __init__(self, catalog):
         super().__init__()
         self.catalog = catalog
+        self.project_entries = {}
+
+    @property
+    def entries(self):
+        return {**self.catalog.entries, **{key: item for key, item in self.project_entries.items()
+                                          if key not in self.catalog.entries}}
+
+    def set_project_datasets(self, datasets):
+        entries = {dataset.key: dataset for dataset in datasets}
+        if entries != self.project_entries:
+            self.project_entries = entries
+            self.changed.emit()
 
     def add(self, *datasets):
         if datasets:
@@ -83,7 +96,7 @@ class CatalogController(QObject):
             self.changed.emit()
 
     def contains(self, dataset):
-        return dataset is not None and dataset.key in self.catalog.entries
+        return dataset is not None and (dataset.key in self.catalog.entries or dataset.key in self.project_entries)
 
     def remove(self, dataset):
         if self.catalog.remove(dataset):
@@ -97,6 +110,7 @@ class DatasetPicker(QComboBox):
         super().__init__()
         self.controller, self.kinds = controller, kinds
         self.import_button = None
+        self.temporary_dataset = None
         self.setAccessibleName("数据来源")
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(16)
@@ -117,13 +131,19 @@ class DatasetPicker(QComboBox):
         directory = self.currentText() if self.isEditable() and current is None else None
         with QSignalBlocker(self):
             self.clear()
-            for dataset in self.controller.catalog.entries.values():
+            entries = self.controller.entries
+            for dataset in entries.values():
                 if dataset.kind in self.kinds:
                     self.addItem(dataset.name, dataset)
+            temporary = self.temporary_dataset
+            if temporary is not None and temporary.key not in entries and temporary.kind in self.kinds:
+                self.addItem(f"{temporary.name}（临时）", temporary)
             if current:
                 self.select(current)
             elif directory is not None:
                 self.set_directory(directory)
+            else:
+                self.setCurrentIndex(-1)
         self.update_display()
         if current and self.currentData() is None:
             self.selection_removed.emit(current)
@@ -175,7 +195,7 @@ class DatasetPicker(QComboBox):
         layout.addWidget(caption)
         layout.addWidget(self, 1)
 
-    def with_import(self, *, from_directory=None, on_import=None):
+    def with_import(self, *, from_directory=None, on_import=None, register=True):
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -190,7 +210,11 @@ class DatasetPicker(QComboBox):
                     dataset = from_directory(directory) if directory else None
                 if dataset is None:
                     return
-                self.controller.add(dataset)
+                if register:
+                    self.controller.add(dataset)
+                else:
+                    self.temporary_dataset = dataset
+                    self.refresh()
                 self.select(dataset)
             except (OSError, ValueError) as error:
                 QMessageBox.warning(row, "导入数据失败", str(error))
@@ -199,6 +223,8 @@ class DatasetPicker(QComboBox):
                 on_import()
 
         self.import_button = button("导入数据…", import_dataset)
+        if not register:
+            self.import_button.setToolTip("导入临时数据，本页使用")
         layout.addWidget(self.import_button)
         return row
 

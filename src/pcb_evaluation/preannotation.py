@@ -1,11 +1,14 @@
 """Generate batches of LabelMe annotations for manual review."""
 
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 import math
 from pathlib import Path
 
 from PIL import Image
 
+from .crop_geometry import CropGeometry
 from .dataset_catalog import Dataset, scan_labelme
 from .dataset_processing import result_directory
 from .file_io import file_version, read_json, write_json
@@ -26,6 +29,9 @@ class PreannotationSettings:
     batch: int = 4
     device: str = ""
     only_missing: bool = True
+    tiled_inference: bool = False
+    tile_rows: int = 2
+    tile_columns: int = 3
 
 
 def preannotation_images(dataset):
@@ -77,11 +83,45 @@ def result_shapes(result, size, task):
     return shapes
 
 
+def predict_tiled(path, predict, settings, cancel):
+    shapes = []
+    with Image.open(path) as opened:
+        image = opened.convert("RGB")
+    with image:
+        windows = CropGeometry.grid_windows(*image.size, settings.tile_rows, settings.tile_columns)
+        for start in range(0, len(windows), settings.batch):
+            check_cancelled(cancel)
+            batch = windows[start:start + settings.batch]
+            with ExitStack() as cleanup:
+                tiles = [cleanup.enter_context(image.crop((left, top, left + width, top + height)))
+                         for _, _, left, top, width, height in batch]
+                try:
+                    results = predict(tiles)
+                except CancelledError:
+                    raise
+                except Exception:
+                    if len(tiles) == 1:
+                        raise
+                    results = []
+                    for tile in tiles:
+                        check_cancelled(cancel)
+                        results.extend(predict([tile]))
+                for result, (_, _, left, top, width, height) in zip(results, batch):
+                    check_cancelled(cancel)
+                    for shape in result_shapes(result, (width, height), settings.task):
+                        shape["points"] = [[x + left, y + top] for x, y in shape["points"]]
+                        shapes.append(shape)
+        return image.size, shapes
+
+
 def preannotate(dataset, weights, destination, settings, cancel=None, *, progress=None, phase=None, workers=1,
                model_factory=None):
     if (settings.task not in {"detect", "segment"} or not 1 <= settings.batch <= 32 or settings.size < 32
             or not 0 <= settings.confidence <= 1 or not 0 <= settings.iou <= 1):
         raise ValueError("预标注参数无效。")
+    if settings.tiled_inference and not all(isinstance(count, int) and 1 <= count <= 100
+                                            for count in (settings.tile_rows, settings.tile_columns)):
+        raise ValueError("预标注分块的行数和列数须为 1 至 100 的整数。")
     weights = Path(weights).resolve(strict=True)
     if not weights.is_file():
         raise ValueError("请选择可读取的本地模型权重。")
@@ -92,7 +132,7 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
     if not selected:
         raise ValueError("当前数据集没有符合条件的图片。")
     if phase is not None:
-        phase("正在批量推理并生成 LabelMe 标注…")
+        phase("正在分块推理并生成 LabelMe 标注…" if settings.tiled_inference else "正在批量推理并生成 LabelMe 标注…")
     if model_factory is None:
         from ultralytics import YOLO
 
@@ -102,14 +142,14 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
     if model.task != settings.task:
         raise ValueError(f"权重的任务类型为 {model.task}，所选类型为 {settings.task}。")
 
-    def predict(paths):
+    def predict(sources):
         args = {"imgsz": settings.size, "conf": settings.confidence, "iou": settings.iou,
-                "batch": len(paths), "verbose": False, "save": False}
+                "batch": len(sources), "verbose": False, "save": False}
         if settings.device.strip():
             args["device"] = settings.device.strip()
-        outputs = model.predict(source=[str(path) for path in paths], **args)
-        if len(outputs) != len(paths):
-            raise RuntimeError(f"模型返回 {len(outputs)} 个结果，共输入 {len(paths)} 张图片。")
+        outputs = model.predict(source=sources, **args)
+        if len(outputs) != len(sources):
+            raise RuntimeError(f"模型返回 {len(outputs)} 个结果，共输入 {len(sources)} 张图片。")
         return outputs
 
     used, records, issues = set(), [], []
@@ -118,17 +158,41 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
         path = source_file(scan.root, sample.image, IMAGE_SUFFIXES)
         return path, file_version(path)
 
+    def whole_image_predictions(paths):
+        try:
+            return predict([str(path) for path in paths])
+        except CancelledError:
+            raise
+        except Exception:
+            predictions = []
+            for path in paths:
+                check_cancelled(cancel)
+                try:
+                    predictions.extend(predict([str(path)]))
+                except CancelledError:
+                    raise
+                except Exception as error:
+                    predictions.append(None)
+                    issues.append(f"{path}：{error}")
+            return predictions
+
     def plan(group, snapshots, predictions):
-        for sample, (source, version), prediction in zip(group, snapshots, predictions):
+        for index, (sample, (source, version)) in enumerate(zip(group, snapshots)):
             check_cancelled(cancel)
-            if prediction is None:
-                yield None
-                continue
-            with Image.open(source) as image:
-                size = image.size
             try:
-                shapes = result_shapes(prediction, size, settings.task)
-            except (ValueError, TypeError, KeyError, IndexError) as error:
+                if settings.tiled_inference:
+                    size, shapes = predict_tiled(source, predict, settings, cancel)
+                else:
+                    prediction = predictions[index]
+                    if prediction is None:
+                        yield None
+                        continue
+                    with Image.open(source) as image:
+                        size = image.size
+                    shapes = result_shapes(prediction, size, settings.task)
+            except CancelledError:
+                raise
+            except Exception as error:
                 issues.append(f"{sample.image}：{error}")
                 yield None
                 continue
@@ -162,17 +226,7 @@ def preannotate(dataset, weights, destination, settings, cancel=None, *, progres
             group = selected[start:start + settings.batch]
             snapshots = list(process(snapshot, group))
             paths = [path for path, _ in snapshots]
-            try:
-                predictions = predict(paths)
-            except Exception:
-                predictions = []
-                for path in paths:
-                    check_cancelled(cancel)
-                    try:
-                        predictions.extend(predict([path]))
-                    except Exception as error:
-                        predictions.append(None)
-                        issues.append(f"{path}：{error}")
+            predictions = None if settings.tiled_inference else whole_image_predictions(paths)
             for index, record in enumerate(process(publish, plan(group, snapshots, predictions)), 1):
                 if record is not None:
                     records.append(record)

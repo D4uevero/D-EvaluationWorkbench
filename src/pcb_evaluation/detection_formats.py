@@ -1,26 +1,29 @@
-"""Write COCO and VOC from the workbench's CSV split manifest."""
+"""Export detection and ROI classification datasets from the workbench."""
 
-from dataclasses import replace
+from collections import Counter, defaultdict
+from dataclasses import asdict, replace
 from math import ceil, floor
+from os.path import normcase
 from pathlib import Path
+from random import Random
 import xml.etree.ElementTree as ET
 
 from PIL import Image
 
 from .dataset_catalog import Dataset
 from .dataset_processing import result_directory
-from .dataset_splits import DATASET_SPLITS
+from .dataset_splits import DATASET_SPLITS, split_counts
 from .file_io import read_json, write_json
 from .grid import IMAGE_SUFFIXES
-from .paths import allocate_image_name
+from .paths import allocate_image_name, augmented_image_name
 from .progress import data_worker_map, measured
 from .tasks import check_cancelled
 from .training_export import (
-    CLASSES, apply_augmented_plan, augment_samples, augmentation_jobs, copy_image, read_samples, sample_errors,
-    save_augmented_plan, source_file,
+    CLASSES, YoloExportPlan, apply_augmented_plan, augment_samples, augmentation_jobs,
+    copy_image, export_counts, export_yolo, read_samples, sample_errors, save_augmented_plan, source_file,
 )
-from .training_split import save_manifest
-from .training_transforms import coarse_label
+from .training_split import relative_name, save_manifest, scan_split_entries
+from .training_transforms import augment, augmentation_recipes, coarse_label, save_processed_image
 
 
 def write_voc(path, image_name, size, depth, rectangles):
@@ -164,26 +167,167 @@ def load_roi_dataset(directory):
     return Dataset.from_paths(root, f"{root.parent.name} / {root.name}", kind="classification")
 
 
-def export_classification(dataset: Dataset, destination, cancel=None, *, progress=None, workers=1):
+def prepare_direct_yolo(dataset, ratios, split_seed, cancel=None, *, progress=None, workers=1):
+    split_counts(0, ratios)
+    root, entries, issues = scan_split_entries(dataset, cancel, progress=progress, workers=workers)
+    eligible = []
+    groups = defaultdict(list)
+    for entry in entries:
+        check_cancelled(cancel)
+        unknown = {coarse_label(name) for name in entry.labels}.difference(CLASSES)
+        if unknown:
+            issues.append({"file": entry.image, "type": "未知检测大类",
+                           "detail": ", ".join(sorted(unknown))})
+        else:
+            eligible.append(entry)
+            groups[normcase(entry.origin or str(root / entry.image))].append(entry)
+    if not eligible:
+        return YoloExportPlan(root, ()), issues
+
+    targets = list(split_counts(len(eligible), ratios))
+    active = [index for index, ratio in enumerate(ratios) if ratio]
+    if len(groups) < len(active):
+        raise ValueError(f"有 {len(groups)} 组独立原图，至少需要 {len(active)} 组才能填满所选集合。")
+    for index in active:
+        if not targets[index]:
+            donor = max(active, key=targets.__getitem__)
+            targets[donor] -= 1
+            targets[index] = 1
+
+    ordered = [groups[key] for key in sorted(groups)]
+    Random(split_seed).shuffle(ordered)
+    ordered.sort(key=len, reverse=True)
+    counts = [0] * len(DATASET_SPLITS)
+    splits_by_image = {}
+    for group_index, entries_in_group in enumerate(ordered):
+        check_cancelled(cancel)
+        empty = [index for index in active if not counts[index]]
+        candidates = empty if len(ordered) - group_index == len(empty) else active
+        selected = max(candidates, key=lambda index: targets[index] - counts[index])
+        counts[selected] += len(entries_in_group)
+        splits_by_image.update((entry.image, DATASET_SPLITS[selected]) for entry in entries_in_group)
+    return YoloExportPlan(root, tuple(replace(entry, split=splits_by_image[entry.image]) for entry in eligible)), issues
+
+
+def export_direct_yolo(dataset, destination, ratios, split_seed, settings, cancel=None, *, progress=None, on_phase=None,
+                       workers=1):
+    plan, issues = prepare_direct_yolo(dataset, ratios, split_seed, cancel, progress=progress, workers=workers)
+    counts = export_counts(plan, settings)
+    if not plan.entries:
+        return None, counts, issues
+    if settings.augmentation is not None and (not settings.augment_splits
+            or any(not counts[split]["originals"] for split in settings.augment_splits)):
+        raise ValueError("请选择比例大于 0 的增强集合。")
+    parent = Path(destination).expanduser().resolve()
+    if parent.is_relative_to(plan.source):
+        raise ValueError("请选择数据集目录以外的输出位置。")
+    check_cancelled(cancel)
+    parent.mkdir(parents=True, exist_ok=True)
+    output = export_yolo(plan, parent, settings, cancel, progress=progress, on_phase=on_phase, workers=workers,
+                         omit_empty_splits=True)
+    return output, counts, issues
+
+
+def classification_assignments(samples, ratios, seed, cancel):
+    split_counts(len(samples), ratios)  # Validate ratios before assigning groups.
+    weights = {split: ratio / sum(ratios) for split, ratio in zip(DATASET_SPLITS, ratios) if ratio}
+    groups = defaultdict(list)
+    categories = Counter()
+    for relative, sample in samples:
+        check_cancelled(cancel)
+        origin = sample.get("origin_image") or sample.get("source_image") or relative.as_posix()
+        groups[normcase(origin)].append(relative)
+        categories[relative.parts[0]] += 1
+
+    ordered = [groups[key] for key in sorted(groups)]
+    Random(seed).shuffle(ordered)
+    ordered.sort(key=len, reverse=True)
+    counts = {split: Counter() for split in weights}
+    assignments = {}
+    for index, group in enumerate(ordered):
+        check_cancelled(cancel)
+        labels = Counter(relative.parts[0] for relative in group)
+        empty = [split for split in weights if not counts[split]]
+        eligible = empty if len(ordered) - index == len(empty) else weights
+
+        def gain(split):
+            # Reduce per-class error without letting common classes hide rare ones.
+            return sum(quantity * (2 * (weights[split] * categories[name] - counts[split][name]) - quantity)
+                       / categories[name] for name, quantity in labels.items())
+
+        selected = max(eligible, key=gain)
+        counts[selected].update(labels)
+        assignments.update(dict.fromkeys(group, selected))
+    return assignments
+
+
+def export_classification(dataset: Dataset, destination, cancel=None, *, progress=None, workers=1,
+                          ratios=None, split_seed=42, augmentation=None, augment_splits=()):
     root = Path(dataset.root).resolve()
     if dataset.kind != "classification":
         raise ValueError("请选择 ROI 裁剪生成的分类数据集。")
     result = read_roi_result(root)
-    samples = [(Path(sample["image"]).relative_to(root.name), sample) for sample in result["samples"]]
-    with result_directory(destination, "分类样本", root) as (stage, final):
-        def copy_sample(relative):
-            check_cancelled(cancel)
-            path = source_file(root, relative, IMAGE_SUFFIXES)
-            target = stage / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            copy_image(path, target)
+    samples = list({Path(relative_name(sample["image"])).relative_to(root.name): sample
+                    for sample in result["samples"]}.items())
+    if not samples:
+        raise ValueError("所选 ROI 数据集没有可导出的裁片。")
+    assignments = classification_assignments(samples, ratios, split_seed, cancel) if ratios is not None else {}
+    if augmentation is not None and ratios is not None:
+        enabled = {split for split, ratio in zip(DATASET_SPLITS, ratios) if ratio}
+        if not augment_splits or not set(augment_splits) <= enabled:
+            raise ValueError("请选择比例大于 0 的增强集合。")
 
-        paths = dict.fromkeys(relative for relative, _ in samples)
+    def target_for(relative):
+        return Path(assignments[relative]) / relative if assignments else relative
+
+    used = {target_for(relative).with_suffix("").as_posix().casefold() for relative, _ in samples}
+
+    def planned_samples():
+        for relative, sample in samples:
+            check_cancelled(cancel)
+            target = target_for(relative)
+            split = assignments.get(relative)
+            record = {**sample, "image": target.as_posix()}
+            if split is not None:
+                record["split"] = split
+            variants = []
+            if augmentation is not None and (split is None or split in augment_splits):
+                for index, operations, seed in augmentation_recipes(augmentation, relative.as_posix()):
+                    name = allocate_image_name(augmented_image_name(target, index), used)
+                    variants.append((name, operations, seed))
+            yield relative, target, record, variants
+
+    with result_directory(destination, "分类样本", root) as (stage, final):
+        def copy_sample(planned):
+            check_cancelled(cancel)
+            relative, target, record, variants = planned
+            path = source_file(root, relative, IMAGE_SUFFIXES)
+            output = stage / target
+            output.parent.mkdir(parents=True, exist_ok=True)
+            copy_image(path, output)
+            rows = [record]
+            if variants:
+                with Image.open(path) as image:
+                    for name, operations, seed in variants:
+                        check_cancelled(cancel)
+                        transformed, _ = augment(image, (), operations, seed)
+                        try:
+                            save_processed_image(transformed, stage / name)
+                        finally:
+                            if transformed is not image:
+                                transformed.close()
+                        rows.append({**record, "image": name.as_posix(),
+                                     "operations": [operation for operation, _ in operations]})
+            return rows
+
+        manifest = []
         with data_worker_map(workers, cancel=cancel) as process:
-            for _ in measured(process(copy_sample, paths), progress, total=len(paths)):
-                pass
+            for rows in measured(process(copy_sample, planned_samples()), progress, total=len(samples)):
+                manifest.extend(rows)
         check_cancelled(cancel)
-        manifest = [{**sample, "image": relative.as_posix()} for relative, sample in samples]
+        settings = {"ratios": ratios, "split_seed": split_seed,
+                    "augmentation": asdict(augmentation) if augmentation is not None else None,
+                    "augment_splits": augment_splits}
         write_json(stage / "result_manifest.json", {**result, "workbench_result": "classification",
-                                                  "samples": manifest})
+                                                  "settings": settings, "samples": manifest})
     return final

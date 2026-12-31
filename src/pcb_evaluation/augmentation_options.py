@@ -28,6 +28,7 @@ class AugmentationOptions(QWidget):
         super().__init__()
         self.validation_only = False
         self.all_samples = all_samples
+        self.unpartitioned = False
         initial = augmentation or Augmentation()
         values = dict(initial.operations)
         if compact:
@@ -130,8 +131,17 @@ class AugmentationOptions(QWidget):
 
     def set_validation_only(self, fixed):
         self.validation_only = fixed
-        fixed_scope = fixed or self.all_samples
-        self.enabled_checkbox.setVisible(not fixed_scope)
+        self.update_scope()
+
+    def set_unpartitioned(self, enabled):
+        self.unpartitioned = enabled
+        self.update_scope()
+
+    def update_scope(self):
+        forced = self.validation_only or self.all_samples
+        fixed_scope = forced or self.unpartitioned
+        self.fixed_scope.setText("增强范围　val（验证集）" if self.validation_only else "增强范围　全部原图")
+        self.enabled_checkbox.setVisible(not forced)
         self.scope_selector.setVisible(not fixed_scope)
         self.fixed_scope.setVisible(fixed_scope)
         self.refresh_enabled()
@@ -145,7 +155,7 @@ class AugmentationOptions(QWidget):
     def settings(self):
         if not self.augmentation_enabled():
             return None, ()
-        if self.all_samples:
+        if self.all_samples or self.unpartitioned:
             splits = DATASET_SPLITS
         elif self.validation_only:
             splits = ("val",)

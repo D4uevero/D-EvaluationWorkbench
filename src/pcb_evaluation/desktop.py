@@ -32,7 +32,7 @@ from .ok_split_page import OkSplitPage
 from .paths import configure_runtime, default_run_dir
 from .processing_pages import FormatExportPage, PreannotationPage, PreprocessingPage
 from .production_page import ProductionPage
-from .project_manager import choose_project_dataset
+from .project_page import ProjectDatasetsPage
 from .qt_widgets import (
     ALIGN, PathField, WorkProgress, button, card, fill_table, inference_caption, label, metric_tile,
     show_skipped_manifests, table,
@@ -60,6 +60,7 @@ class EvaluationWindow(QMainWindow):
         self.feedback_queue = FeedbackQueue(runtime / "supplemental-data" / "evaluation-feedback.json")
         self.closing = False
         self.active_run = None
+        self.comparison_run_id = None
         self.calculation = None
         self.classification_calculation = None
         self.classifier_settings = default_models()
@@ -86,17 +87,20 @@ class EvaluationWindow(QMainWindow):
         content.addWidget(self.stack, 1)
         shell.addLayout(content, 1)
         self.management_index, self.management_tabs = self.group()
+        projects, projects_layout = self.page()
+        self.project_page = ProjectDatasetsPage(projects_layout, self.catalog, self.tasks)
+        self.projects_tab = self.management_tabs.addTab(projects, "项目与数据集")
         catalog = QWidget()
         catalog.setObjectName("page")
         catalog_layout = QVBoxLayout(catalog)
         catalog_layout.setContentsMargins(14, 12, 14, 12)
         catalog_layout.setSpacing(8)
-        self.catalog_page = CatalogPage(catalog_layout, self.catalog, self.tasks, self.dataset_handoff,
-                                        import_project=self.import_project_dataset)
+        self.catalog_page = CatalogPage(catalog_layout, self.catalog, self.tasks, self.dataset_handoff)
         self.catalog_tab = self.management_tabs.addTab(catalog, "图片与标注")
         preannotation, preannotation_layout = self.page(scroll=True)
         self.preannotation_page = PreannotationPage(preannotation_layout, self.catalog, self.tasks, output, self.browse_dataset)
-        self.management_tabs.addTab(preannotation, "模型预标注")
+        self.preannotation_tab = self.management_tabs.addTab(preannotation, "模型预标注")
+        self.management_tabs.currentChanged.connect(self.activate_management_tab)
 
         preprocess, preprocess_layout = self.page("数据预处理")
         self.preprocessing_page = PreprocessingPage(preprocess_layout, self.catalog, self.tasks, output, self.dataset_handoff)
@@ -190,7 +194,6 @@ class EvaluationWindow(QMainWindow):
         self.timer.start(350)
         initial = self.refresh_runs()
         if initial:
-            self.source.input.setText(initial["source"])
             self.weights.input.setText(initial["weights"])
             self.set_inference_inputs(initial["inference"])
             if initial.get("classification_models"):
@@ -199,6 +202,7 @@ class EvaluationWindow(QMainWindow):
                 self.track_inference(initial)
             elif initial["status"] != "completed" or not self.run_selector.currentData():
                 self.show_progress(initial)
+        self.activate_management_tab(self.management_tabs.currentIndex())
 
     def create_sidebar(self):
         sidebar = QFrame()
@@ -224,18 +228,6 @@ class EvaluationWindow(QMainWindow):
         self.navigation.button(0).setChecked(True)
         layout.addStretch()
         return sidebar
-
-    def import_project_dataset(self):
-        try:
-            dataset = choose_project_dataset(self)
-            if dataset is None:
-                return
-            existing = self.catalog.catalog.entries.get(dataset.key)
-            if existing is None:
-                self.catalog.add(dataset)
-            self.browse_dataset(existing or dataset)
-        except (OSError, KeyError, ValueError) as error:
-            QMessageBox.warning(self, "导入项目数据集失败", str(error))
 
     def group(self):
         page = QWidget()
@@ -280,6 +272,9 @@ class EvaluationWindow(QMainWindow):
         inference.addWidget(label("检测模型", "cardTitle"))
         self.source = PathField("测试数据", "选择包含测试图片的目录")
         self.weights = PathField("检测模型权重", "选择 .pt 目标检测权重", "PyTorch 权重 (*.pt)")
+        self.inference_datasets = DatasetPicker(self.catalog)
+        self.inference_datasets.bind(self.source, part="images")
+        inference.addWidget(self.inference_datasets.with_import())
         inference.addWidget(self.source)
         inference.addWidget(self.weights)
         inference.addLayout(self.create_inference_inputs())
@@ -567,12 +562,20 @@ class EvaluationWindow(QMainWindow):
         self.open_group(self.evaluation_index)
 
     def page_changed(self, index):
-        if index == self.evaluation_index:
+        if index == self.management_index:
+            self.activate_management_tab(self.management_tabs.currentIndex())
+        elif index == self.evaluation_index:
             self.activate_evaluation_tab(self.evaluation_tabs.currentIndex())
         elif index == self.stats_group:
             self.activate_stats_tab(self.stats_tabs.currentIndex())
         elif index == self.supplemental_index:
             self.activate_supplemental_tab(self.supplemental_tabs.currentIndex())
+
+    def activate_management_tab(self, index):
+        if index == self.projects_tab:
+            self.project_page.refresh()
+        elif index == self.catalog_tab and self.stack.currentIndex() == self.management_index:
+            self.catalog_page.activate()
 
     def activate_evaluation_tab(self, index):
         if self.stack.currentIndex() != self.evaluation_index:
@@ -608,9 +611,9 @@ class EvaluationWindow(QMainWindow):
                 self.ok_crop_page.activate(self.ok_collection_page.destination.input.text().strip())
 
     def browse_dataset(self, dataset, *, review=False, review_images=None):
+        self.catalog_page.select(dataset, show_all=True, review=review, review_images=review_images)
         self.open_group(self.management_index)
         self.management_tabs.setCurrentIndex(self.catalog_tab)
-        self.catalog_page.select(dataset, show_all=True, review=review, review_images=review_images)
 
     def open_training_export(self):
         self.format_export_page.select_yolo()
@@ -729,6 +732,10 @@ class EvaluationWindow(QMainWindow):
 
     def change_run(self):
         run_id = self.run_selector.currentData()
+        if run_id != self.comparison_run_id:
+            self.comparison_run_id = run_id
+            self.annotation_datasets.setCurrentIndex(-1)
+            self.annotations.input.clear()
         self.reset_comparison_check()
         self.set_report(None)
         if not run_id:
@@ -744,12 +751,10 @@ class EvaluationWindow(QMainWindow):
             return
         run = self.store.status(run_id)
         mode = "裁片直接推理" if run.get("tile_comparison") else "原图六宫格推理"
-        self.comparison_source.setText(f"{mode} · {run['total']:,} 张\n推理图片　{run['source']}")
+        self.comparison_source.setText(f"{mode} · {run['total']:,} 张\n本次推理的图片目录：{run['source']}")
         if self.active_run is None:
             self.show_progress(run)
         saved = self.store.report(run_id, "latest")
-        if saved:
-            self.annotations.input.setText(saved["annotations"])
         report = self.store.latest_detection_report(run_id)
         if report:
             self.set_report(report)
@@ -1087,6 +1092,7 @@ class EvaluationWindow(QMainWindow):
         self.supplemental_page.close()
         self.ok_collection_page.close()
         self.manual_confirmation_page.close()
+        self.project_page.close()
         self.catalog_page.close()
         self.preprocessing_page.close()
         self.preannotation_page.close()

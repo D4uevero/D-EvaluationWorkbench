@@ -38,6 +38,8 @@ class DatasetStatsPage:
                                      thread_name_prefix="dataset-stats")
         self.pending = None
         self.report = None
+        self.report_source = None
+        self.scan_source = None
         self.started = False
 
         layout.setSpacing(10)
@@ -46,7 +48,7 @@ class DatasetStatsPage:
         self.data_source = DatasetSourceField(catalog, default_directory=DEFAULT_DATASET)
         self.dataset_picker = self.data_source.dataset_picker
         self.data_source.input.returnPressed.connect(self.start_scan)
-        self.data_source.changed.connect(self.update_scan_button)
+        self.data_source.changed.connect(self.source_changed)
         source_layout.addWidget(self.data_source)
         layout.addWidget(source_card)
 
@@ -133,6 +135,13 @@ class DatasetStatsPage:
     def update_scan_button(self):
         self.scan_button.setEnabled(self.pending is None and bool(self.data_source.value()))
 
+    def source_changed(self):
+        self.update_scan_button()
+        source = self.data_source.value()
+        if self.pending is None and (self.report is None or source != self.report_source):
+            self.display_report(None)
+            self.status.setText("当前数据来源待扫描。" if source else "请选择数据来源。")
+
     def activate(self):
         if not self.started:
             self.start_scan()
@@ -142,6 +151,7 @@ class DatasetStatsPage:
         if self.pending is not None or not source:
             return
         self.started = True
+        self.scan_source = source
         self.display_report(None)
         self.data_source.setEnabled(False)
         self.workers.setEnabled(False)
@@ -161,22 +171,27 @@ class DatasetStatsPage:
         self.data_source.setEnabled(True)
         self.workers.setEnabled(True)
         self.update_scan_button()
+        if self.data_source.value() != self.scan_source:
+            self.progress.hide()
+            self.source_changed()
+            return
         try:
             report = result.result()
         except (OSError, ValueError, RuntimeError) as error:
             self.progress.hide()
             self.status.setText(f"扫描失败：{error}")
             return
-        self.display_report(report)
+        self.display_report(report, source=self.scan_source)
         self.progress.complete()
         summary = report["summary"]
         self.status.setText(
-            f"{summary['images']:,} 张图片 · {summary['paired_images']:,} 张有配对标注"
+            f"统计来源：{report['source']}\n{summary['images']:,} 张图片 · {summary['paired_images']:,} 张有配对标注"
             f" · {summary['boxes']:,} 个框 · {summary['coarse_count']:,} 个大类 · {summary['label_count']:,} 个完整标签"
         )
 
-    def display_report(self, report):
+    def display_report(self, report, *, source=None):
         self.report = report
+        self.report_source = (source or self.data_source.value()) if report is not None else None
         self.export_button.setEnabled(report is not None)
         self.excel_button.setEnabled(report is not None)
         classes = report["classes"] if report else []

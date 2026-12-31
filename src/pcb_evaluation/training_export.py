@@ -272,8 +272,8 @@ def yolo_paths(root, sample):
             (root / "labels" / split / sample.name).with_suffix(".txt"))
 
 
-def write_yolo_stage(root, samples, scratch, cancel, progress, process):
-    for split in DATASET_SPLITS:
+def write_yolo_stage(root, samples, scratch, cancel, progress, process, *, splits=DATASET_SPLITS):
+    for split in splits:
         (root / "images" / split).mkdir(parents=True)
         (root / "labels" / split).mkdir(parents=True)
 
@@ -559,7 +559,7 @@ def export_augmented_split(directory, destination, augmentation, split, cancel=N
 
 
 def export_yolo(plan, destination, settings=YoloExportSettings(), cancel=None, *, progress=None, on_phase=None,
-                workers=1, previous_export=None):
+                workers=1, previous_export=None, omit_empty_splits=False):
     """Write a new dataset and publish only after all image/label pairs succeed."""
     parent = Path(destination).expanduser().resolve(strict=True)
     if not parent.is_dir():
@@ -654,7 +654,8 @@ def export_yolo(plan, destination, settings=YoloExportSettings(), cancel=None, *
                         reports.append({"step": step, "directory": relative.as_posix(), "images": len(samples)})
 
                 begin(STAGE_NAMES["yolo"])
-                exported = write_yolo_stage(stage, samples, scratch, cancel, progress, process)
+                splits = {sample.entry.split for sample in samples} if omit_empty_splits else DATASET_SPLITS
+                exported = write_yolo_stage(stage, samples, scratch, cancel, progress, process, splits=splits)
                 if previous is not None:
                     begin("复制已有训练集和测试集")
                     copy_reused_samples(previous, stage, reused, cancel, progress, process)
@@ -673,6 +674,10 @@ def export_yolo(plan, destination, settings=YoloExportSettings(), cancel=None, *
                                   defect_coverage=DEFECT_COVERAGE, augmented_plan=PLAN_FILE,
                                   scan_issues=augmented_plan.scan_issues)
             yaml = [f"{split}: images/{split}\n" for split in yaml_splits]
+            if omit_empty_splits:
+                present = {record["split"] for record in exported}
+                yaml = [f"{split}: images/{split}\n" if split in present else f"{split}: null\n"
+                        for split in DATASET_SPLITS]
             yaml.append("names:\n")
             yaml.extend(f"  {index}: {name}\n" for name, index in CLASS_IDS.items())
             (stage / "data.yaml").write_text("".join(yaml), encoding="utf-8")

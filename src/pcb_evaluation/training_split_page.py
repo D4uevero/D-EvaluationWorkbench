@@ -1,6 +1,7 @@
 """Generate, review, and save training split manifests in the desktop app."""
 
 import csv
+import os
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from .augmented_split import PAIR_FIELDS, PLAN_FILE, read_split_reports, split_reports
+from .dataset_catalog import Dataset
 from .dataset_stats_page import ISSUE_NAMES
 from .incremental_split_dialog import IncrementalSplitDialog
 from .progress import DEFAULT_DATA_WORKERS, MAX_DATA_WORKERS
@@ -49,6 +51,8 @@ class TrainingSplitPage:
         self.entries = {}
         self.train_only_rows = []
         self.source = None
+        self.plan_dataset = None
+        self.scan_source = None
         self.path = None
         self.dirty = False
         self.generated_randomly = False
@@ -125,6 +129,8 @@ class TrainingSplitPage:
         layout.addWidget(self.progress)
         self.status = label("", "muted", wrap=True)
         layout.addWidget(self.status)
+        self.manifest_source = label("", "fieldLabel", wrap=True)
+        layout.addWidget(self.manifest_source)
         self.summary = label("", "fieldLabel", wrap=True)
         self.summary.hide()
         layout.addWidget(self.summary)
@@ -220,6 +226,12 @@ class TrainingSplitPage:
         self.save.setEnabled(ready and (bool(self.entries) or self.augmented_plan is not None))
         self.export.setEnabled(ready and (self.augmented_plan is not None or (not augmented and self.reports is None)))
         self.export_train_only.setEnabled(ready and bool(self.train_only_rows))
+        self.manifest_source.setVisible(self.source is not None)
+        if self.source is not None:
+            message = f"当前清单来源：{self.manifest_source_name()}"
+            if self.source_differs_from_manifest():
+                message += "\n所选待划分数据与当前清单不同。生成新清单前可保存当前调整。"
+            self.manifest_source.setText(message)
         self.update_selection()
 
     def update_selection(self):
@@ -238,6 +250,7 @@ class TrainingSplitPage:
             if not dialog.exec():
                 return
             self.augmented_options = dialog.options
+            self.scan_source = directory
             self.status.setText("正在生成增强后随机划分清单…")
             self.progress.begin()
             self.pending = self.executor.submit(plan_augmented_split, directory, *dialog.options, self.cancel,
@@ -247,6 +260,7 @@ class TrainingSplitPage:
             return
         self.status.setText("正在读取图片与标注…")
         self.progress.begin()
+        self.scan_source = directory
         seed = self.split_seed.value() if self.split_method.currentData() else None
         self.pending = self.executor.submit(generate_manifest, directory, self.cancel, progress=self.progress.record,
                                             workers=workers, random_seed=seed)
@@ -268,28 +282,30 @@ class TrainingSplitPage:
             return
         self.progress.complete()
         if self.split_method.currentData() == AUGMENTED_METHOD:
-            self.display_reports(split_reports(result.samples, CLASSES), plan=result)
+            self.display_reports(split_reports(result.samples, CLASSES), plan=result, scan_source=self.scan_source)
             self.dirty = True
             self.status.setText(f"已生成 {len(result.samples):,} 条待导出样本 · {len(result.scan_issues):,} 条扫描异常")
             return
         source, entries, issues = result
-        self.display(source, entries, issues)
+        self.display(source, entries, issues, scan_source=self.scan_source)
         self.generated_randomly = self.split_method.currentData()
         self.dirty = bool(entries)
         method = "随机划分" if self.generated_randomly else "分层划分"
         self.status.setText(f"已生成{method}清单 · {len(issues):,} 条扫描异常" if entries
                             else "没有可划分的图片，请查看扫描异常或选择其他目录。")
 
-    def display(self, source, entries, issues=(), path=None):
+    def display(self, source, entries, issues=(), path=None, *, scan_source=None):
         self.augmented_plan = self.reports = None
         self.show_report_tabs(False)
         self.source, self.path = source, path
+        self.plan_dataset = scan_source if isinstance(scan_source, Dataset) else None
         multiple_sources = any(entry.source is not None for entry in entries)
         self.entries = {
             str((entry.source or source) / entry.image) if multiple_sources else entry.image: entry
             for entry in entries
         }
-        self.data_source.show_directory(source)
+        if scan_source is None:
+            self.data_source.show_directory(source)
         self.search.clear()
         self.split_filter.setCurrentIndex(0)
         self.filter_images()
@@ -345,13 +361,15 @@ class TrainingSplitPage:
         self.tabs.setTabVisible(self.report_defects_tab, show)
         self.tabs.setCurrentIndex(self.report_samples_tab if show else self.images_tab)
 
-    def display_reports(self, reports, *, plan=None, path=None):
+    def display_reports(self, reports, *, plan=None, path=None, scan_source=None):
         self.reports, self.augmented_plan, self.path = reports, plan, path
         self.entries.clear()
         self.train_only_rows = []
+        self.source = plan.source if plan is not None else None
+        self.plan_dataset = scan_source if isinstance(scan_source, Dataset) else None
         if plan is not None:
-            self.source = plan.source
-            self.data_source.show_directory(plan.source)
+            if scan_source is None:
+                self.data_source.show_directory(plan.source)
             self.augmented_options = plan.augmentation, plan.split
         self.split_method.setCurrentIndex(self.split_method.findData(AUGMENTED_METHOD))
         self.report_search.clear()
@@ -545,6 +563,18 @@ class TrainingSplitPage:
         if self.entries:
             return YoloExportPlan(self.source, tuple(self.entries.values()))
         return None
+
+    def manifest_source_name(self):
+        return f"{self.plan_dataset.name} · {self.source}" if self.plan_dataset is not None else str(self.source)
+
+    def source_differs_from_manifest(self):
+        selected = self.data_source.value()
+        if not selected or self.source is None:
+            return False
+        if isinstance(selected, Dataset) and self.plan_dataset is not None:
+            return selected.key != self.plan_dataset.key
+        path = selected.root if isinstance(selected, Dataset) else selected
+        return os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self.source))
 
     def export_finished(self, plan, destination):
         # A background export only saves the snapshot it received at startup.

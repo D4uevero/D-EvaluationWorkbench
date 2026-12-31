@@ -53,8 +53,8 @@ class DatasetCatalog:
         self.load_error = None
         if self.path.exists():
             try:
-                records = read_json(self.path)["datasets"]
-                loaded = [Dataset(**item) for item in records]
+                data = read_json(self.path)
+                loaded = [Dataset(**item) for item in data["datasets"]]
                 entries = {dataset.key: dataset for dataset in loaded}
             except (OSError, TypeError, KeyError, ValueError, RecursionError) as error:
                 self.load_error = f"数据集登记无法读取：{self.path}（{error}）"
@@ -76,7 +76,8 @@ class DatasetCatalog:
     def _save_entries(self, pending):
         if self.load_error:
             raise ValueError(self.load_error)
-        write_json(self.path, {"version": 1, "datasets": [asdict(item) for item in pending.values()]})
+        data = {"version": 1, "datasets": [asdict(item) for item in pending.values()]}
+        write_json(self.path, data)
         self.entries = pending
 
 

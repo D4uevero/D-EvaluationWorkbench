@@ -132,7 +132,7 @@ class AnnotationLabelDialog(QDialog):
 
 
 class CatalogPage:
-    def __init__(self, layout, controller, tasks, handoff, *, import_project=None):
+    def __init__(self, layout, controller, tasks, handoff):
         self.panel = layout.parentWidget()
         self.controller = controller
         self.handoff = handoff
@@ -158,16 +158,12 @@ class CatalogPage:
         self.picker = DatasetPicker(controller)
         self.picker.add_to_source_row(controls)
         controls.addWidget(button("导入数据", self.import_dataset, "primary"))
-        if import_project is not None:
-            controls.addWidget(button("从项目导入…", import_project))
         controls.addWidget(button("更多选项设置", self.register))
         controls.addWidget(button("重新扫描", self.start_scan))
         self.remove_dataset_button = button("移除数据集", self.remove_dataset)
-        self.remove_dataset_button.setToolTip("取消所选数据集的登记，保留原文件")
         self.remove_dataset_button.setEnabled(False)
-        self.picker.currentIndexChanged.connect(
-            lambda: self.remove_dataset_button.setEnabled(self.picker.currentData() is not None)
-        )
+        self.picker.currentIndexChanged.connect(self.update_remove_button)
+        controller.changed.connect(self.update_remove_button)
         controls.addWidget(self.remove_dataset_button)
         content.addLayout(controls)
 
@@ -332,7 +328,14 @@ class CatalogPage:
         if controller.catalog.load_error:
             self.job.status.setText(controller.catalog.load_error)
         self.picker.activated.connect(self.start_scan)
+        self.picker.selection_removed.connect(self.start_scan)
+        controller.dataset_scanned.connect(self.use_project_scan)
         self.update_buttons()
+
+    def activate(self):
+        dataset = self.picker.currentData()
+        if dataset is not None and self.scan_key != dataset.key and self.job.pending is None:
+            self.select(dataset, show_all=True)
 
     def select(self, dataset, *, show_all=False, review=False, review_images=None):
         self.review_key = dataset.key if review else None
@@ -368,15 +371,20 @@ class CatalogPage:
 
     def remove_dataset(self):
         dataset = self.picker.currentData()
-        if dataset is None:
+        if dataset is None or dataset.key in self.controller.project_entries:
             return
         try:
             self.controller.remove(dataset)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self.panel, "移除数据集失败", str(error))
             return
-        self.start_scan()
         self.job.status.setText(f"已取消登记「{dataset.name}」")
+
+    def update_remove_button(self):
+        dataset = self.picker.currentData()
+        in_project = dataset is not None and dataset.key in self.controller.project_entries
+        self.remove_dataset_button.setEnabled(dataset is not None and not in_project)
+        self.remove_dataset_button.setToolTip("项目数据集由项目登记提供" if in_project else "从工作台列表移除，保留原文件")
 
     def start_scan(self, *_signal, selected_image=None):
         dataset = self.picker.currentData()
@@ -410,6 +418,11 @@ class CatalogPage:
             return
         self.scanned(result, resume_review=self.review_key is not None and selected_image is None,
                      selected_image=selected_image)
+
+    def use_project_scan(self, dataset, result):
+        selected = self.picker.currentData()
+        if selected is not None and selected.key == dataset.key and self.job.pending is None:
+            self.scanned(result, preserve_view=True)
 
     def scanned(self, result, *, resume_review=False, after_image=None, selected_image=None, preserve_view=False):
         self.scan = result

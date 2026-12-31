@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout,
-    QLineEdit, QMessageBox, QRadioButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QRadioButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .augmentation_options import AugmentationOptions
@@ -17,12 +17,19 @@ from .dataset_processing import (
     ANNOTATED_BATCH, OK_CANDIDATE_BATCH, AnnotationBatchCollision, LabelOutput,
     cleanup_candidates, export_annotation_batches, preprocess_dataset, recycle_candidate_images, rename_labels,
 )
-from .detection_formats import export_classification, export_detection_format, load_roi_dataset, read_roi_result
+from .dataset_splits import DATASET_SPLITS, DEFAULT_SPLIT_RATIOS
+from .detection_formats import (
+    export_classification, export_detection_format, export_direct_yolo, load_roi_dataset, prepare_direct_yolo,
+    read_roi_result,
+)
 from .preannotation import PreannotationSettings, preannotate, preannotation_images
 from .qt_widgets import PathField, button, card, fill_table, label, table
-from .training_export import AugmentedExportPlan, YoloExportPlan, export_planned_split, export_yolo, load_augmented_plan
+from .training_export import (
+    AugmentedExportPlan, YoloExportPlan, YoloExportSettings, export_counts, export_planned_split, export_yolo,
+    load_augmented_plan,
+)
 from .training_export_dialog import YoloExportOptions
-from .training_split import ASSIGNMENTS, EXCLUDED
+from .training_split import ASSIGNMENTS, DEFAULT_SPLIT_SEED, EXCLUDED
 from .workbench_widgets import DatasetPicker, WorkbenchTask, add_processing_threads
 
 
@@ -73,6 +80,7 @@ PREPROCESS_OPERATIONS = (
     ("批量标签重命名", "rename", "批量重命名"),
     ("数据检查", "inspect", "扫描候选"),
     ("按标注状态分批导出", "annotation_batches", "导出批次"),
+    ("导出 YOLO 检测", "yolo", "导出 YOLO 检测"),
 )
 
 
@@ -82,13 +90,14 @@ class PreprocessingPage:
         self.catalog = catalog
         self.handoff = handoff
         self.ok_candidates = None
+        self.yolo_result = None
         self.controls = QWidget()
         controls = QVBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(9)
         layout.addWidget(self.controls, 1)
         self.dataset = DatasetPicker(catalog)
-        controls.addWidget(self.dataset.with_import())
+        controls.addWidget(self.dataset.with_import(register=False))
 
         controls.addWidget(label("处理方式", "fieldLabel"))
         methods = QGridLayout()
@@ -189,10 +198,33 @@ class PreprocessingPage:
         self.batch_layout = choice((("保留子目录", False), ("平铺输出", True)))
         self.batch_layout.setMaximumWidth(300)
         batches.addRow("目录结构", self.batch_layout)
+        yolo = form_page(parameters)
+        self.yolo_tabs = QTabWidget()
+        ratios_form = form_page(self.yolo_tabs)
+        ratios = QHBoxLayout()
+        self.yolo_ratios = {}
+        for split, default in zip(DATASET_SPLITS, (100, 0, 0)):
+            caption = label(split, "fieldLabel")
+            field = integer(0, 100, default)
+            field.setAccessibleName(f"{split} 比例")
+            caption.setBuddy(field)
+            ratios.addWidget(caption)
+            ratios.addWidget(field)
+            self.yolo_ratios[split] = field
+        ratios.addStretch()
+        ratios_form.addRow("导出比例", ratios)
+        self.yolo_seed = integer(0, 2_147_483_647, DEFAULT_SPLIT_SEED)
+        ratios_form.addRow("划分种子", self.yolo_seed)
+        ratios_form.addRow(label("只导出比例大于 0 的集合。同一原图的样本留在同一集合。", "muted", wrap=True))
+        self.yolo_tabs.addTab(ratios_form.parentWidget(), "划分设置")
+        self.yolo_augmentation = AugmentationOptions(augmentation=None, splits=(), compact=True)
+        self.yolo_tabs.addTab(self.yolo_augmentation, "增强设置")
+        yolo.addRow(self.yolo_tabs)
+        yolo.addRow(button("预览与检查", self.preview_yolo))
         self.option_pages = {
             "grid": grid.parentWidget(), "roi": roi.parentWidget(), "labels": labels.parentWidget(),
             "augment": self.augmentation, "rename": rename.parentWidget(), "inspect": inspect.parentWidget(),
-            "annotation_batches": batches.parentWidget(),
+            "annotation_batches": batches.parentWidget(), "yolo": yolo.parentWidget(),
         }
         for page in self.option_pages.values():
             page.hide()
@@ -221,6 +253,8 @@ class PreprocessingPage:
         self.retry_batch_button.setToolTip("给重名的导出副本添加编号并同步更新配对标注。")
         self.retry_batch_button.hide()
         actions.addWidget(self.retry_batch_button)
+        self.open_yolo_button = button("打开导出目录", self.open_yolo_result)
+        actions.addWidget(self.open_yolo_button)
         actions.addStretch(1)
         controls.addLayout(actions)
         self.job = WorkbenchTask(layout, "数据预处理", tasks, controls=self.controls)
@@ -233,7 +267,12 @@ class PreprocessingPage:
         self.catalog.changed.connect(self.update_result_actions)
         self.check_mode.currentIndexChanged.connect(self.clear_candidates)
         self.minimum_area.valueChanged.connect(self.clear_candidates)
+        for field in self.yolo_ratios.values():
+            field.valueChanged.connect(self.refresh_yolo_scopes)
+        self.yolo_seed.valueChanged.connect(self.clear_candidates)
+        self.yolo_augmentation.changed.connect(self.clear_candidates)
         self.operation.button(0).setChecked(True)
+        self.refresh_yolo_scopes()
         self.update_result_actions()
 
     def current_operation(self):
@@ -254,24 +293,32 @@ class PreprocessingPage:
         self.destination.setVisible(operation not in {"inspect", "rename"})
         self.start_button.setText(action)
         self.retry_batch_button.hide()
-        self.clear_candidates()
+        self.clear_candidates(reset_details=True)
         self.update_result_actions()
 
     def select(self, dataset):
         self.dataset.select(dataset)
 
-    def clear_candidates(self, *_signal):
+    def clear_candidates(self, *_signal, reset_details=False):
         self.candidate_review.clear()
-        inspecting = self.current_operation() == "inspect"
+        operation = self.current_operation()
+        inspecting = operation == "inspect"
+        exporting_yolo = operation == "yolo"
         self.candidate_review.setVisible(inspecting)
         self.details.setVisible(not inspecting)
-        if inspecting and self.job.pending is None:
+        if exporting_yolo:
+            self.yolo_result = None
+            self.open_yolo_button.hide()
+        if reset_details or exporting_yolo:
+            self.details.setRowCount(0)
+        if self.job.pending is None and (reset_details or inspecting or exporting_yolo):
+            self.job.progress.hide()
             self.job.status.clear()
 
     def start(self, *, rename_conflicts=False):
         dataset = self.dataset.currentData()
         if dataset is None:
-            self.job.status.setText("请先选择已登记的数据集。")
+            self.job.status.setText("请选择数据集或导入临时数据。")
             return
         operation = self.current_operation()
         self.clear_candidates()
@@ -297,6 +344,16 @@ class PreprocessingPage:
         destination = self.destination.input.text().strip()
         if not destination:
             self.job.status.setText("请选择结果保存位置。")
+            return
+        if operation == "yolo":
+            try:
+                ratios, seed, settings = self.direct_yolo_settings()
+            except ValueError as error:
+                self.job.status.setText(str(error))
+                return
+            self.job.start("正在扫描并导出 YOLO 检测数据…", export_direct_yolo, self.show_yolo_result,
+                           dataset, destination, ratios, seed, settings, progress=progress,
+                           on_phase=self.job.record_phase, workers=workers, show_counts=True)
             return
         if operation == "annotation_batches":
             if not (self.include_annotated.isChecked() or self.include_ok.isChecked()):
@@ -328,6 +385,78 @@ class PreprocessingPage:
 
     def renamed(self, result):
         self.job.status.setText(f"已更新 {result[0]} 个 JSON 中的 {result[1]} 个标签。")
+
+    def refresh_yolo_scopes(self):
+        for split, control in self.yolo_augmentation.splits.items():
+            available = self.yolo_ratios[split].value() > 0
+            control.setEnabled(available)
+            if not available:
+                control.setChecked(False)
+        self.clear_candidates()
+
+    def direct_yolo_settings(self):
+        ratios = tuple(field.value() for field in self.yolo_ratios.values())
+        if not any(ratios):
+            raise ValueError("请至少为一个集合填写大于 0 的比例。")
+        augmentation, splits = self.yolo_augmentation.settings()
+        return ratios, self.yolo_seed.value(), YoloExportSettings(augmentation=augmentation, augment_splits=splits)
+
+    def preview_yolo(self):
+        dataset = self.dataset.currentData()
+        if dataset is None:
+            self.job.status.setText("请选择数据集或导入临时数据。")
+            return
+        try:
+            ratios, seed, settings = self.direct_yolo_settings()
+        except ValueError as error:
+            self.job.status.setText(str(error))
+            return
+        self.clear_candidates()
+        self.job.start("正在扫描 LabelMe 数据…", prepare_direct_yolo,
+                       lambda result: self.show_yolo_preview(dataset, settings, result),
+                       dataset, ratios, seed, progress=self.job.progress.record,
+                       workers=self.workers.value(), show_counts=True)
+
+    def show_yolo_preview(self, dataset, settings, result):
+        if self.current_operation() != "yolo":
+            self.clear_candidates(reset_details=True)
+            return
+        if dataset != self.dataset.currentData():
+            self.job.progress.hide()
+            self.job.status.setText("数据来源已更改，请重新预览。")
+            return
+        plan, issues = result
+        rows = [(item["file"], item["type"], item["detail"]) for item in issues]
+        rows.extend((entry.image, f"待转换至 {entry.split}", entry.annotation) for entry in plan.entries)
+        fill_table(self.details, rows)
+        summary = self.yolo_count_summary(export_counts(plan, settings))
+        status = f"已配对待转换 {len(plan.entries):,} 张 · {len(issues):,} 条异常"
+        self.job.status.setText(f"{status}\n{summary}" if summary else status)
+
+    @staticmethod
+    def yolo_count_summary(counts):
+        parts = []
+        for split, tally in counts.items():
+            if tally["originals"]:
+                part = f"{split} {tally['originals']:,} 张原图"
+                if tally["augmented"]:
+                    part += f" + {tally['augmented']:,} 张增强图"
+                parts.append(part)
+        return " · ".join(parts)
+
+    def show_yolo_result(self, result):
+        self.yolo_result, counts, issues = result
+        fill_table(self.details, [(item["file"], item["type"], item["detail"]) for item in issues])
+        if self.yolo_result is None:
+            self.job.status.setText(f"没有可转换的图片 · {len(issues):,} 条异常")
+        else:
+            self.job.status.setText(f"已导出 · {self.yolo_count_summary(counts)} · {len(issues):,} 条异常\n"
+                                    f"{self.yolo_result}")
+        self.update_result_actions()
+
+    def open_yolo_result(self):
+        if self.yolo_result is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.yolo_result)))
 
     def show_result(self, result):
         directory, datasets, count, issues = result
@@ -361,7 +490,9 @@ class PreprocessingPage:
                                       f"输出：{target}") for source, target, annotation in error.rows])
 
     def update_result_actions(self):
-        has_results = self.result_picker.count() > 0
+        direct = self.current_operation() == "yolo"
+        has_results = not direct and self.result_picker.count() > 0
+        self.open_yolo_button.setVisible(direct and self.yolo_result is not None)
         self.result_picker.setVisible(has_results)
         self.next_button.setVisible(has_results)
         self.next_button.setEnabled(self.catalog.contains(self.result_picker.currentData()))
@@ -419,49 +550,107 @@ class PreannotationPage:
         self.result = None
         self.result_images = None
         controls = QWidget()
-        form = QFormLayout(controls)
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(12)
         self.dataset = DatasetPicker(catalog)
-        self.weights = PathField("模型权重", "选择检测或分割权重", "YOLO 模型 (*.pt *.torchscript *.onnx *.engine)")
-        self.output = PathField("预标注保存位置", "请选择输出目录")
+        self.weights = PathField("模型权重", "选择检测或分割权重", "YOLO 模型 (*.pt *.torchscript *.onnx *.engine)",
+                                 inline=True)
+        self.output = PathField("保存位置", "请选择预标注输出目录", inline=True)
         self.output.input.setText(str(output))
+        self.output.input.setCursorPosition(0)
         self.task = choice((("目标检测", "detect"), ("实例分割", "segment")))
         self.size = integer(32, 4096, 640)
         self.confidence, self.iou = fraction(0.25), fraction(0.7)
         self.batch = integer(1, 32, 4)
-        self.device = QLineEdit(placeholderText="自动，或填写 cpu / 0")
+        self.batch.setToolTip("整图模式下每批的图片数，分块模式下每批的裁片数。")
+        self.device = QLineEdit(placeholderText="自动 / cpu / 0")
+        self.tiled_inference = QCheckBox("启用分块预标注")
+        self.tiled_inference.setToolTip("在内存中划分原图，将预测坐标映射回原图。")
+        self.tile_rows, self.tile_columns = integer(1, 100, 2), integer(1, 100, 3)
         self.only_missing = QCheckBox("仅处理缺少 JSON 的图片")
         self.only_missing.setChecked(True)
-        form.addRow(self.dataset.with_import())
-        form.addRow(self.weights)
-        form.addRow(self.output)
-        form.addRow("模型任务", self.task)
-        parameters = QHBoxLayout()
-        for title, widget in (("推理尺寸", self.size), ("置信度", self.confidence), ("NMS IoU", self.iou),
-                              ("批量大小", self.batch)):
-            parameters.addWidget(label(title))
-            parameters.addWidget(widget, 1)
-        form.addRow(parameters)
-        form.addRow("运行设备", self.device)
-        form.addRow(self.only_missing)
+
+        inputs, input_layout = card()
+        input_layout.setContentsMargins(16, 10, 16, 12)
+        input_layout.setSpacing(8)
+        input_layout.addWidget(label("数据与模型", "cardTitle"))
+        for field in (self.dataset.with_import(), self.weights, self.output):
+            input_layout.addWidget(field)
+        controls_layout.addWidget(inputs)
+        options = QHBoxLayout()
+        options.setSpacing(12)
+        options.addWidget(self.inference_panel(), 3)
+        options.addWidget(self.scope_panel(), 2)
+        controls_layout.addLayout(options)
+
         actions = QHBoxLayout()
         self.workers = add_processing_threads(actions, "preannotation/processingThreads")
         self.workers.setToolTip("扫描原图和标注、写出预标注时使用的线程数")
+        actions.addStretch()
         actions.addWidget(button("生成预标注", self.start, "primary"))
         self.review = button("浏览并确认结果", self.open_result)
         self.review.setEnabled(False)
         self.catalog.changed.connect(self.update_review)
         actions.addWidget(self.review)
-        form.addRow(actions)
+        controls_layout.addLayout(actions)
         layout.addWidget(controls)
+        self.job = WorkbenchTask(layout, "模型预标注", tasks, controls=controls)
         self.issues = table(("预标注失败明细",))
         layout.addWidget(self.issues, 1)
-        self.job = WorkbenchTask(layout, "模型预标注", tasks, controls=controls)
         for dataset in reversed(self.catalog.catalog.entries.values()):
             if images := preannotation_images(dataset):
                 self.result, self.result_images = dataset, images
                 self.job.status.setText(f"上次预标注结果 · {Path(dataset.root).parent}")
                 break
         self.update_review()
+
+    def inference_panel(self):
+        panel, layout = card()
+        layout.setContentsMargins(16, 10, 16, 12)
+        layout.setSpacing(8)
+        layout.addWidget(label("推理参数", "cardTitle"))
+        parameters = QGridLayout()
+        parameters.setHorizontalSpacing(12)
+        parameters.setVerticalSpacing(4)
+        fields = (("模型任务", self.task), ("推理尺寸", self.size), ("批量大小", self.batch),
+                  ("置信度", self.confidence), ("NMS IoU", self.iou), ("运行设备", self.device))
+        for index, (title, field) in enumerate(fields):
+            row, column = divmod(index, 3)
+            caption = label(title, "fieldLabel")
+            caption.setBuddy(field)
+            field.setAccessibleName(title)
+            parameters.addWidget(caption, row * 2, column)
+            parameters.addWidget(field, row * 2 + 1, column)
+            parameters.setColumnStretch(column, 1)
+        layout.addLayout(parameters)
+        return panel
+
+    def scope_panel(self):
+        panel, layout = card()
+        layout.setContentsMargins(16, 10, 16, 12)
+        layout.setSpacing(8)
+        layout.addWidget(label("处理范围", "cardTitle"))
+        layout.addWidget(self.only_missing)
+        layout.addWidget(self.tiled_inference)
+        grid_options = QWidget()
+        grid = QHBoxLayout(grid_options)
+        grid.setContentsMargins(0, 0, 0, 0)
+        for title, control in (("行数", self.tile_rows), ("列数", self.tile_columns)):
+            caption = label(title, "fieldLabel")
+            caption.setBuddy(control)
+            control.setAccessibleName(f"分块{title}")
+            control.setMaximumWidth(76)
+            control.setEnabled(False)
+            self.tiled_inference.toggled.connect(control.setEnabled)
+            grid.addWidget(caption)
+            grid.addWidget(control)
+        grid.addStretch()
+        grid_options.hide()
+        self.tiled_inference.toggled.connect(grid_options.setVisible)
+        layout.addWidget(grid_options)
+        layout.addStretch()
+        return panel
 
     def start(self):
         dataset, weights, output = self.dataset.currentData(), self.weights.input.text().strip(), self.output.input.text().strip()
@@ -470,7 +659,8 @@ class PreannotationPage:
             return
         settings = PreannotationSettings(self.task.currentData(), self.size.value(), self.confidence.value(),
                                          self.iou.value(), self.batch.value(), self.device.text(),
-                                         self.only_missing.isChecked())
+                                         self.only_missing.isChecked(), tiled_inference=self.tiled_inference.isChecked(),
+                                         tile_rows=self.tile_rows.value(), tile_columns=self.tile_columns.value())
         self.job.start("正在扫描目录并配对标注…", preannotate, self.finished, dataset, weights, output,
                        settings, progress=self.job.progress.record, phase=self.job.record_phase,
                        workers=self.workers.value(), show_counts=True)
@@ -499,7 +689,7 @@ EXPORT_FORMATS = (
     ("YOLO 检测", "YOLO"),
     ("COCO", "COCO"),
     ("Pascal VOC", "VOC"),
-    ("分类样本目录", "classification"),
+    ("分类模型", "classification"),
 )
 
 
@@ -535,6 +725,7 @@ class FormatExportPage:
         self.detection_source.addWidget(self.manifest, 2)
         self.classification = DatasetPicker(catalog, kinds=("classification",))
         self.classification_row = self.classification.with_import(from_directory=load_roi_dataset)
+        self.classification.import_button.setText("选择 ROI 裁剪结果…")
         source_fields = QFormLayout()
         source_fields.addRow("划分来源", self.detection_source)
         source_fields.addRow(self.classification_row)
@@ -562,6 +753,11 @@ class FormatExportPage:
         self.yolo_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.yolo_area.setWidget(self.yolo_options)
         content.addWidget(self.yolo_area, 1)
+        self.classification_area = ParameterArea()
+        self.classification_area.setWidgetResizable(True)
+        self.classification_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.classification_area.setWidget(self.create_classification_options())
+        content.addWidget(self.classification_area, 1)
         self.output = PathField("导出保存位置", "选择数据集目录外的位置", inline=True)
         self.output.input.setText(str(output))
 
@@ -582,6 +778,44 @@ class FormatExportPage:
         self.classification.currentIndexChanged.connect(self.update_fields)
         self.manifest.input.textChanged.connect(self.update_fields)
         self.update_fields()
+
+    def create_classification_options(self):
+        panel = QWidget()
+        controls = QVBoxLayout(panel)
+        controls.setContentsMargins(2, 2, 2, 2)
+        settings, settings_layout = card()
+        self.classification_split = QCheckBox("按比例划分")
+        settings_layout.addWidget(self.classification_split)
+        ratio_panel = QWidget()
+        ratios = QHBoxLayout(ratio_panel)
+        ratios.setContentsMargins(0, 0, 0, 0)
+        self.classification_ratios = []
+        for title, default in zip(DATASET_SPLITS, DEFAULT_SPLIT_RATIOS):
+            field = integer(0, 100, default)
+            caption = label(title, "fieldLabel")
+            caption.setBuddy(field)
+            ratios.addWidget(caption)
+            ratios.addWidget(field)
+            self.classification_ratios.append(field)
+        self.classification_seed = integer(0, 2_147_483_647, 42)
+        seed = label("划分种子", "fieldLabel")
+        seed.setBuddy(self.classification_seed)
+        ratios.addWidget(seed)
+        ratios.addWidget(self.classification_seed)
+        ratios.addStretch()
+        settings_layout.addWidget(ratio_panel)
+        settings_layout.addWidget(label("划分时，同一原图的所有 ROI 裁片进入同一集合。", "muted", wrap=True))
+        controls.addWidget(settings)
+        self.classification_augmentation = AugmentationOptions(augmentation=None, splits=(), compact=True)
+        self.classification_augmentation.set_unpartitioned(True)
+        controls.addWidget(self.classification_augmentation)
+        controls.addStretch()
+        ratio_panel.hide()
+        self.classification_split.toggled.connect(ratio_panel.setVisible)
+        self.classification_split.toggled.connect(
+            lambda checked: self.classification_augmentation.set_unpartitioned(not checked)
+        )
+        return panel
 
     def current_format(self):
         return EXPORT_FORMATS[self.formats.checkedId()][1]
@@ -606,10 +840,11 @@ class FormatExportPage:
         self.source_fields.setRowVisible(self.detection_source, detecting)
         self.manifest.setVisible(detecting and self.source.currentData() == "file")
         self.source_fields.setRowVisible(self.classification_row, not detecting)
+        self.classification_area.setVisible(not detecting)
         yolo = target == "YOLO"
         self.yolo_area.setVisible(yolo)
         self.detection_parameters.setVisible(target in {"COCO", "VOC"})
-        self.export_button.setText(f"导出 {target}" if detecting else "导出分类样本")
+        self.export_button.setText(f"导出 {target}" if detecting else "导出分类模型数据")
 
         if not detecting:
             self.plan_source.hide()
@@ -642,9 +877,13 @@ class FormatExportPage:
                 totals = " · ".join(f"{name} {counts[part]:,}" for name, part in zip(partitions, ASSIGNMENTS))
                 modified = " · 含未保存调整" if self.source.currentData() == "current" and self.split_page.dirty else ""
                 description = " · 增强参数取自计划" if planned else ""
-                self.summary.setText(f"{totals}{modified}{description}")
+                mismatch = self.source.currentData() == "current" and self.split_page.source_differs_from_manifest()
+                note = "\n划分页已选其他待划分数据，导出将使用下方清单来源。" if mismatch else ""
+                self.summary.setText(f"{totals}{modified}{description}{note}")
         self.plan_source.setVisible(plan is not None)
         source_path = str(plan.source) if plan is not None else ""
+        if plan is not None and self.source.currentData() == "current":
+            source_path = self.split_page.manifest_source_name()
         self.plan_source.setText(source_path)
         self.plan_source.setCursorPosition(0)
         self.plan_source.setToolTip(source_path)
@@ -679,12 +918,31 @@ class FormatExportPage:
             if not dataset:
                 self.classification.setFocus()
                 return
+            try:
+                augmentation, splits = self.classification_augmentation.settings()
+            except ValueError as error:
+                self.job.status.setText(str(error))
+                return
+            ratios = (tuple(field.value() for field in self.classification_ratios)
+                      if self.classification_split.isChecked() else None)
+            options.update(ratios=ratios, split_seed=self.classification_seed.value(),
+                           augmentation=augmentation, augment_splits=splits)
             worker, args = export_classification, (dataset, destination)
         else:
             try:
                 plan = self.current_plan()
                 if plan is None:
                     raise ValueError("请选择划分清单。")
+                if self.source.currentData() == "current" and self.split_page.source_differs_from_manifest():
+                    buttons = QMessageBox.StandardButton
+                    answer = QMessageBox.question(
+                        self.job.controls, "确认导出当前清单",
+                        f"划分页已选择其他待划分数据。本次将按当前清单导出：\n"
+                        f"{self.split_page.manifest_source_name()}\n\n是否继续？",
+                        buttons.Yes | buttons.No, buttons.No,
+                    )
+                    if answer != buttons.Yes:
+                        return
                 planned = isinstance(plan, AugmentedExportPlan)
                 if target == "YOLO":
                     worker, args, params = self.yolo_task(plan, destination, planned)

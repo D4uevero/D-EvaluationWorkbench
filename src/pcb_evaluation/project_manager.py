@@ -1,63 +1,59 @@
-"""Pick a registered LabelMe dataset for the PCB workbench."""
+"""Access project registrations from the PCB workbench."""
 
 from pathlib import Path
-
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QMessageBox
 
 from .dataset_catalog import Dataset
 
 
-def choose_project_dataset(parent) -> Dataset | None:
-    from dataset_manager.infrastructure.paths import AppPaths
-    from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
+class ProjectDirectory:
+    def __init__(self):
+        from dataset_manager.infrastructure.paths import AppPaths
 
-    projects = []
-    for project in JsonProjectRepository(AppPaths.discover().projects).list():
-        datasets = [dataset for dataset in project.datasets if dataset.data_format.casefold() == "labelme"]
-        if datasets:
-            projects.append((project.name, datasets))
-    if not projects:
-        QMessageBox.information(parent, "从项目导入数据集", "项目中还没有登记 LabelMe 数据集。")
-        return None
+        self.paths = AppPaths.discover()
 
-    dialog = QDialog(parent)
-    dialog.setWindowTitle("从项目导入数据集")
-    dialog.setMinimumWidth(420)
-    form = QFormLayout(dialog)
-    project_picker, dataset_picker = QComboBox(), QComboBox()
-    path = QLabel()
-    path.setWordWrap(True)
-    form.addRow("项目", project_picker)
-    form.addRow("数据集", dataset_picker)
-    form.addRow("数据目录", path)
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
-    buttons.button(QDialogButtonBox.StandardButton.Open).setText("打开数据集")
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    form.addRow(buttons)
+    def _repository(self):
+        from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
 
-    def show_path():
-        dataset = dataset_picker.currentData()
-        path.setText(dataset.root_path if dataset is not None else "")
+        return JsonProjectRepository(self.paths.projects)
 
-    def load_datasets(index):
-        dataset_picker.clear()
-        for dataset in projects[index][1]:
-            dataset_picker.addItem(dataset.name, dataset)
+    def list(self):
+        return self._repository().list() if self.paths.projects.exists() else []
 
-    project_picker.addItems([name for name, _ in projects])
-    project_picker.currentIndexChanged.connect(load_datasets)
-    dataset_picker.currentIndexChanged.connect(show_path)
-    load_datasets(project_picker.currentIndex())
-    if dialog.exec() == QDialog.DialogCode.Accepted:
-        return _workbench_dataset(dataset_picker.currentData())
-    return None
+    def create(self, name):
+        from dataset_manager.application.services.project_service import ProjectService
 
+        return ProjectService(self._repository()).create_project(name)
 
-def _workbench_dataset(source):
-    if source.data_format.casefold() != "labelme":
-        raise ValueError("PCB 工作台的数据集登记需要 LabelMe 格式。")
-    root = Path(source.root_path).expanduser().resolve()
-    dataset = Dataset.from_paths(root, source.name, source.image_directory, source.annotation_directory)
-    dataset.directories()
-    return dataset
+    def add_dataset(self, project_id, dataset):
+        from dataset_manager.domain.models.project import Dataset as ProjectDataset
+        from dataset_manager.domain.models.project import TaskType, utc_now_iso
+
+        root, images, annotations = dataset.directories()
+        repository = self._repository()
+        project = repository.get(project_id)
+        for existing in project.datasets:
+            try:
+                registered = self.workbench_dataset(existing)
+            except (OSError, ValueError):
+                continue
+            if registered.key == dataset.key:
+                return existing
+        member = ProjectDataset.create(dataset.name, str(root), str(images), str(annotations), TaskType.OBJECT_DETECTION)
+        project.datasets.append(member)
+        project.updated_at = utc_now_iso()
+        repository.save(project)
+        return member
+
+    def remove_dataset(self, project_id, dataset_id):
+        from dataset_manager.application.services.dataset_service import DatasetService
+        from dataset_manager.infrastructure.scanning.scan_cache import ScanCacheStore
+
+        service = DatasetService(self._repository(), ScanCacheStore(self.paths.cache))
+        return service.delete_dataset_management_info(project_id, dataset_id)
+
+    @staticmethod
+    def workbench_dataset(source):
+        if source.data_format.casefold() != "labelme":
+            raise ValueError("PCB 工作台的数据集登记需要 LabelMe 格式。")
+        root = Path(source.root_path).expanduser().resolve()
+        return Dataset.from_paths(root, source.name, source.image_directory, source.annotation_directory)
